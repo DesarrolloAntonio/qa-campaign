@@ -304,23 +304,36 @@ class WhereATapLands(Screen):
         r = self.scrolled(items(200, *range(1, 9)), items(-100, *range(2, 10)), "desc=Delete", "--in", "text=QA_Item8")
         self.passes(r)
         self.assertEqual(["970 1850"], self.taps())
-        self.fresh()
-        r = self.scrolled(items(200, *range(1, 9)), items(-100, *range(2, 10)), "desc=Delete", "--in", "text=QA_Item8", "--index", "0")
-        self.assertEqual(["970 1850"], self.taps(), "an index inside the item is not the screen's: " + r.stderr)
+
+    def test_an_index_inside_an_item_is_not_the_screens(self):
+        # Two buttons of one card, the item named: rows that left above it do not change which is the second.
+        def cards(first_y, *numbers):
+            return screen(n("RecyclerView", FULL, *[
+                n("LinearLayout", (0, y, 1080, y + 300), text(f"QA_Item{i}", (40, y + 40, 500, y + 100)),
+                  n("ImageButton", (700, y + 80, 840, y + 220), desc="More", clickable="true"),
+                  n("ImageButton", (900, y + 80, 1040, y + 220), desc="More", clickable="true"))
+                for y, i in ((first_y + 300 * k, i) for k, i in enumerate(numbers))], scrollable="true"))
+        self.passes(self.scrolled(cards(200, *range(1, 9)), cards(-100, *range(2, 10)),
+                                  "desc=More", "--in", "text=QA_Item8", "--index", "1"))
+        self.assertEqual(["970 1850"], self.taps())
 
     def test_an_index_on_a_bar_that_does_not_scroll_is_still_tapped(self):
         bar = screen(text("Home", (0, 100, 300, 200), clickable="true"), text("Home", (0, 2290, 300, 2390), clickable="true"))
         self.passes(self.ui(bar, "tap", "text=Home", "--index", "1"))
         self.assertEqual(["150 2340"], self.taps())
 
-    def test_an_index_on_a_bar_is_good_while_the_list_above_it_scrolls(self):
-        # The title says Home and so does the tab, so the tab needs its index — and the swipe moved the list.
-        def home(first):
-            return screen(text("Home", (40, 100, 400, 200)),
-                          n("RecyclerView", (0, 300, 1080, 2200), row(f"QA_Item{first}", 300), scrollable="true"),
+    def test_a_control_of_a_bar_is_itself_whatever_the_list_above_it_does(self):
+        # The swipe that clears the gesture bar moves the list and not the bar. Its index was refused for that,
+        # and a row that came in with the tab's own name was tapped in its place.
+        def tabs(*rows):
+            return screen(n("RecyclerView", (0, 300, 1080, 2200), *[row(t, 300 + 300 * k) for k, t in enumerate(rows)], scrollable="true"),
                           n("View", (0, 2240, 360, 2400), text("Home", (100, 2260, 260, 2390)), clickable="true"))
-        self.passes(self.scrolled(home(1), home(3), "text=Home", "--index", "1"))
-        self.assertEqual(["180 2320"], self.taps())
+        for before, after, index in ((("Home", "QA_Item1"), ("Home", "QA_Item2"), ("--index", "1")),
+                                     (("Home", "QA_Item1"), ("QA_Item1", "QA_Item2"), ("--index", "1")),
+                                     (("QA_Item1",), ("QA_Item1", "Home"), ())):
+            self.fresh()
+            self.passes(self.scrolled(tabs(*before), tabs(*after), "text=Home", *index))
+            self.assertEqual(["180 2320"], self.taps(), f"{before} → {after}")
 
     def test_an_index_that_counted_nothing_is_no_index(self):
         # `--index 0` on the only Save of a form.
@@ -629,6 +642,8 @@ class GivingTheDeviceBack(Screen):
         self.passes(self.run_ui("fontscale", "2.0"))
         self.passes(self.run_ui("fontscale", "reset"))
         self.assertEqual("null", self.settings("system font_scale"))
+        # Not the word "null" stored as a font size, which would read back the same.
+        self.assertIn("shell settings delete system font_scale", self.adb_calls())
 
     def test_what_somebody_set_by_hand_in_between_is_the_new_original(self):
         self.passes(self.run_ui("fontscale", "2.0"))

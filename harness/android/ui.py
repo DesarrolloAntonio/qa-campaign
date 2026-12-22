@@ -555,14 +555,18 @@ def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False)
     # whole screen — another card's Delete.
     after = dump()
     again = find_in(sel, within, after)
+    if not any(p.scrollable for p in ancestors(matched)):
+        # A bottom bar stays while the list above it moves: what is still in its place is the same control,
+        # whatever came into the list before it.
+        still = next((m for m in again if where(m) == where(matched)), None)
+        if still is not None:
+            return still, clickable_ancestor(still)
     if len(again) <= (index or 0):
         raise SystemExit(f"NOT found after scrolling it clear of the system bars: {sel!r}" + (f" in {within!r}" if within else ""))
     # Even so, a place in the list means nothing once rows left or came in: `--index 7` was the next item's
     # Delete, and the first match was a row that had come in above. The WHOLE tree is compared, because with
-    # rows of one height another item lands on exactly the same bounds. Outside anything that scrolls, the
-    # same bounds are the same control: a bottom bar, while the list above it moved.
-    fixed = where(again[index or 0]) == where(matched) and not any(p.scrollable for p in ancestors(matched))
-    if not fixed and [where(x) for x in after] != [where(x) for x in nodes]:
+    # rows of one height another item lands on exactly the same bounds.
+    if [where(x) for x in after] != [where(x) for x in nodes]:
         counted = index is not None and not (within and len(again) == len(found))
         came_in_above = index is None and direction < 0 and not allow_any and len({id(clickable_ancestor(m)) for m in again}) > 1
         if counted or came_in_above:
