@@ -335,6 +335,14 @@ class WhereATapLands(Screen):
             self.passes(self.scrolled(tabs(*before), tabs(*after), "text=Home", *index))
             self.assertEqual(["180 2320"], self.taps(), f"{before} → {after}")
 
+    def test_a_list_that_does_not_say_it_scrolls_is_not_a_bar(self):
+        # A web page scrolls inside a div, and no node says so. Another item's Delete is then on the same bounds.
+        def silent(*numbers):
+            return items(20, *numbers).replace('scrollable="true"', 'scrollable="false"')
+        r = self.scrolled(silent(*range(1, 9)), silent(*range(3, 11)), "desc=Delete", "--index", "7")
+        self.assertEqual([], self.taps(), "index 7 is another item now")
+        self.refuses(r, "moved")
+
     def test_an_index_that_counted_nothing_is_no_index(self):
         # `--index 0` on the only Save of a form.
         def form(y):

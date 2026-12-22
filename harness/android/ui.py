@@ -555,10 +555,12 @@ def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False)
     # whole screen — another card's Delete.
     after = dump()
     again = find_in(sel, within, after)
-    if not any(p.scrollable for p in ancestors(matched)):
-        # A bottom bar stays while the list above it moves: what is still in its place is the same control,
-        # whatever came into the list before it.
-        still = next((m for m in again if where(m) == where(matched)), None)
+    # A bottom bar stays while the list above it moves: what is still in its place is the same control, whatever
+    # came into the list before it. Only if NOTHING outside a scrollable moved: a web page can scroll without
+    # any node saying so, and then the same place holds another item's.
+    if not in_a_scrollable(matched) and [where(x) for x in after if not in_a_scrollable(x)] == \
+            [where(x) for x in nodes if not in_a_scrollable(x)]:
+        still = next((m for m in again if where(m) == where(matched) and not in_a_scrollable(m)), None)
         if still is not None:
             return still, clickable_ancestor(still)
     if len(again) <= (index or 0):
@@ -576,6 +578,10 @@ def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False)
                 "and name the item (`--in`) or its new place."
             )
     return again[index or 0], clickable_ancestor(again[index or 0])
+
+
+def in_a_scrollable(n):
+    return any(p.scrollable for p in ancestors(n))
 
 
 def where(n):
@@ -729,8 +735,8 @@ def find_in(sel, within=None, nodes=None):
         raise (OtherItems if proven else SystemExit)(
             f"{sel!r} is not inside the same item as {within!r}: the nearest one "
             + ("belongs to the list around it, so it would be another item's. Refusing." if a_list or anchors[0].rid else
-               "is in another row, which looks like another item. Refusing. If they are one card, name the control "
-               "without --in (`--index N`).")
+               "is beside it, in what looks like another item. Refusing. If they are one card, `dump` shows which "
+               "control it is: name that one without --in (its id, or `--index N`).")
         )
     strays = [a for a in anchors[1:] if a is not scope and scope not in ancestors(a)]
     if strays:
