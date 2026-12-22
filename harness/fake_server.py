@@ -10,6 +10,8 @@ body — so the run report can show what the app actually sent.
     fake_server.py --port 18099 --status 200 --delay 40          # a server that answers too late
     fake_server.py --port 18099 --routes routes.json --status 404  # {"GET /api/items": {"status": 200, "body": "[]"}}
                                                                    # --status is what every OTHER path gets
+                                                                   # "GET /api/items?page=2" answers that query only,
+                                                                   # written exactly as the app sends it
 
     fake_server.py --port 18099 --status 200 --body '{"ok":true}' --header "Set-Cookie: sessionid=QA_fake"
 
@@ -20,22 +22,107 @@ build with `android.package` set, and from the device's shell otherwise (it says
 needs --host 0.0.0.0 and the computer's address.
 
 Signing in against it: a cookie session needs the `Set-Cookie` header (--header, or "headers" in a
-route). An account switch as a fake account (SKILL.md R11) also needs every screen it visits to get a
-route — empty lists, not errors — or the errors hide what the previous account left behind.
+route; two cookies there are a list, {"Set-Cookie": ["a=1", "b=2"]}). An account switch as a fake
+account (SKILL.md R11) also needs every screen it visits to get a route — empty lists, not errors — or
+the errors hide what the previous account left behind.
 
 Why it exists: Python's own `HTTPServer` looks the host up in DNS (`getfqdn`) before listening; on a
 Mac that hung, the port sat in CLOSED, and it looked exactly like a blocked sandbox (measured).
 """
 import argparse
+import errno
 import json
+import math
 import os
+import re
+import socket
 import socketserver
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote_plus
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "android"))
-from ui import hide_secrets_in_text          # noqa: E402  — one hiding rule for the whole harness (R11)
+from ui import HIDDEN, hide_secrets_in_text, looks_secret   # noqa: E402  — one hiding rule for the whole harness (R11)
+
+FORM_RE = re.compile(r"(?<![^&\s])(?P<key>[^=&\s]+)=(?P<val>[^&\s]*)")
+# `password:"…"` in a GraphQL query — with every quote escaped when the query travels inside JSON — and
+# `password='…'` in an XML tag. A key starts where its run of characters does: from every `-` of a long
+# base64 value, 240 KB took 11 s (measured).
+QUOTED_RE = re.compile(r"""(?<![\w.\-])(?P<key>[\w.\-]+)\s*[=:]\s*"""
+                       r"""(?P<val>\\"(?:\\\\(?:\\.|.)|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'[^']*')""", re.S)
+# The rule for JSON in hide_secrets_in_text takes an object as the value of the key before it, and
+# `{"user":{"password":"…"}}` — a Rails sign-in, GraphQL variables — printed its password (measured).
+JSON_STRING_RE = re.compile(r'"(?P<key>[^"\\]+)"\s*:\s*(?P<val>"(?:[^"\\]|\\.)*")', re.S)
+TAG_RE = re.compile(r"<(?P<key>[\w.:\-]+)(?:\s[^<>]*)?(?<!/)>")
+JSON_OBJECT_RE = re.compile(r'\{(?:"(?:[^"\\]|\\.)*"|[^{}"])*\}')          # one with no object inside
+PAIR_NAME_RE = re.compile(r'"(?:name|key)"\s*:\s*"(?P<key>[^"]*)"')
+PAIR_VALUE_RE = re.compile(r'("value"\s*:\s*)("(?:[^"\\]|\\.)*"|[^,}\s]+)')
+
+
+def hide_keyed(m):
+    if not looks_secret(unquote_plus(m["key"])) or m["val"].strip("\\\"'") in ("", "true", "false"):
+        return m[0]                            # a flag is not a secret, as in hide_secrets_in_text
+    return m[0][:m.start("val") - m.start()] + HIDDEN
+
+
+def hide_pair(m):
+    name = PAIR_NAME_RE.search(m[0])
+    return PAIR_VALUE_RE.sub(rf'\1"{HIDDEN}"', m[0]) if name and looks_secret(name["key"]) else m[0]
+
+
+def hide_tags(text):
+    """`<password>…</password>`, whatever is inside."""
+    out, at = [], 0
+    for m in TAG_RE.finditer(text):
+        if m.start() < at or not looks_secret(m["key"]):
+            continue
+        end = text.find(f"</{m['key']}", m.end())
+        if end > m.end():
+            out += [text[at:m.end()], HIDDEN]
+            at = end
+    return "".join(out) + text[at:]
+
+
+def hide_body(text, kind="", boundary=None):
+    """What a client sent, with the credentials out of it, in the shapes requests have and stores do not:
+    a form, a multipart form, a GraphQL query, XML, `{"name": "password", "value": "…"}`. A sign-in in
+    each of them printed its password (measured). hide_secrets_in_text does the rest."""
+    if boundary:
+        parts = text.split("--" + boundary)
+        for i, part in enumerate(parts):
+            head, blank, content = part.partition("\r\n\r\n")
+            name = re.search(r'\bname="?(?P<key>[^";\r\n]*)', head)
+            secret = name and looks_secret(unquote_plus(name["key"]))
+            parts[i] = head + blank + (HIDDEN + "\r\n" if secret else hide_body(content))
+        return ("--" + boundary).join(parts)
+    if "urlencoded" in kind or re.fullmatch(r'[^\s{}<>"]+', text):
+        text = FORM_RE.sub(hide_keyed, text)
+    text = JSON_STRING_RE.sub(hide_keyed, QUOTED_RE.sub(hide_keyed, hide_tags(text)))
+    text = JSON_OBJECT_RE.sub(hide_pair, text)
+    return hide_secrets_in_text(text)
+
+
+def hide_query(path):
+    path, mark, query = path.partition("?")
+    return hide_secrets_in_text(path + mark + FORM_RE.sub(hide_keyed, query), inline=True)
+
+
+def header_pairs(pairs, where):
+    """[(name, value)] ready to send: an object holds a name once, so a list is that header repeated."""
+    out = []
+    for name, value in pairs:
+        for v in value if isinstance(value, list) else [value]:
+            text = v.strip() if isinstance(v, str) else json.dumps(v)
+            try:
+                if isinstance(v, (list, dict)) or re.search(r"[\r\n]", name + text):
+                    raise ValueError
+                (name + text).encode("latin-1")
+            except ValueError:
+                raise SystemExit(f"{where}: {name!r} cannot be sent with the value {v!r} — it takes one line of "
+                                 "plain text, or a list of them to send it more than once")
+            out.append((name.strip(), text))
+    return out
 
 
 class NoLookupServer(ThreadingHTTPServer):
@@ -44,6 +131,14 @@ class NoLookupServer(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name, self.server_port = host, port
+
+
+def answers(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), 0.3).close()
+        return True
+    except OSError:
+        return False
 
 
 def main():
@@ -62,6 +157,7 @@ def main():
         # which reads as a network failure, not as the status the test asked for.
         if ":" not in h:
             raise SystemExit(f'--header {h!r}: expected "Name: value"')
+    default_headers = header_pairs([h.split(":", 1) for h in a.header], "--header")
     # A traceback at start reads like a bug in this script (R8): say what is wrong with the file.
     try:
         routes = json.load(open(a.routes)) if a.routes else {}
@@ -72,6 +168,10 @@ def main():
     if not isinstance(routes, dict):
         raise SystemExit(f'--routes {a.routes} must be an object: {{"GET /path": {{"status": 200, "body": "…"}}}}')
     for key, route in routes.items():
+        # It was accepted and never matched, and the request got the default answer: a test of the 401
+        # was a test of the 500, and nothing said so.
+        if not re.fullmatch(r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /[^\s#]*", key):
+            raise SystemExit(f'route {key!r} would never match: write "METHOD /path", as in "GET /api/items"')
         if not isinstance(route, dict):
             raise SystemExit(f'route {key!r} must be an object ({{"status": …, "body": …}}), not {route!r}')
         # A route whose body is written as JSON (an object, a number) used to crash the handler thread
@@ -82,19 +182,32 @@ def main():
             route["status"] = int(route.get("status", a.status))
         except (TypeError, ValueError):
             raise SystemExit(f'route {key!r}: "status" must be a number, not {route.get("status")!r}')
+        try:
+            route["delay"] = float(route.get("delay", a.delay))
+            if not 0 <= route["delay"] < math.inf:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise SystemExit(f'route {key!r}: "delay" must be a number of seconds, not {route.get("delay")!r}')
+        kind, headers = route.get("type", a.type), route.get("headers", {})
+        if not isinstance(kind, str) or not isinstance(headers, dict):
+            raise SystemExit(f'route {key!r}: "type" must be text and "headers" an object ({{"Name": "value"}})')
+        route["type"] = header_pairs([("type", kind)], f"route {key!r}")[0][1]
+        route["headers"] = header_pairs(headers.items(), f"route {key!r}")
 
     class Handler(BaseHTTPRequestHandler):
         def answer(self):
             sent, unread = self.body()
-            route = routes.get(f"{self.command} {self.path.split('?')[0]}", {})
+            route = (routes.get(f"{self.command} {self.path}")
+                     or routes.get(f"{self.command} {self.path.split('?')[0]}") or {})
             status, body = route.get("status", a.status), route.get("body", a.body)
             kind, delay = route.get("type", a.type), route.get("delay", a.delay)
             # The body goes into the run report, and a sign-in or a token refresh posts the credential
             # in it (audit). Same hiding as everywhere else (R11).
             # Hidden first, cut second: cut first, an object under a secret key never closes and what
             # was inside it printed. The query string too — `?api_key=…` is a credential like any other.
-            shown_body = hide_secrets_in_text(sent.decode(errors="replace"))[:300] if sent else ""
-            shown_path = hide_secrets_in_text(self.path, inline=True)
+            shown_body = hide_body(sent.decode(errors="replace"), self.headers.get_content_type(),
+                                   self.headers.get_boundary())[:300] if sent else ""
+            shown_path = hide_query(self.path)
             print(f"{time.strftime('%H:%M:%S')} {self.command} {shown_path} → {status}"
                   + (f"  body: {shown_body}" if sent else "") + unread, flush=True)
             if delay:
@@ -103,10 +216,8 @@ def main():
             self.send_response(status)
             # A list of pairs, not a dict: two `--header "Set-Cookie: …"` are two headers, and a dict
             # kept only the last one (audit) — which is exactly how a server sets two cookies.
-            pairs = [tuple(h.split(":", 1)) for h in a.header]
-            pairs += [(str(k), str(v)) for k, v in route.get("headers", {}).items()]
-            for name, value in pairs:
-                self.send_header(name.strip(), str(value).strip())
+            for name, value in default_headers + route.get("headers", []):
+                self.send_header(name, value)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -147,6 +258,10 @@ def main():
             pass
 
     try:
+        if a.host in ("", "0.0.0.0", "127.0.0.1", "localhost") and answers(a.port):
+            # macOS lets 0.0.0.0 and 127.0.0.1 hold one port at the same time: the new server started, and
+            # what came through `adb reverse` was still answered by the old one.
+            raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
         server = NoLookupServer((a.host, a.port), Handler)
     except OSError as e:
         raise SystemExit(f"cannot listen on {a.host}:{a.port} — {e.strerror or e}. Another fake server "

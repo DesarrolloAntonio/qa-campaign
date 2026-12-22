@@ -8,7 +8,8 @@
 #   net.sh status           airplane mode, validated network, speed, and the test server if configured
 #   net.sh reach [url]      can the APP reach the test server? DNS, TCP and then HTTP — an open port is
 #                           not a server. Default: server.urlFromDevice or server.url in qa.config.json.
-#                           Exit 1 when a layer it checked failed, 2 when it could not check at all
+#                           Exit 1 when a layer it checked failed, 2 when it could not check at all — the
+#                           configured app is not installed, adb stopped answering, no `nc` on the device
 #
 # Device: `--device <alias>` (from `devices` in qa.config.json), `QA_DEVICE=<alias>`, or ANDROID_SERIAL.
 # Exit 1 whenever no device answers: a status printed for a device that is not there is a lie (R8).
@@ -18,7 +19,7 @@
 set -euo pipefail
 
 # Usage needs no adb and no device: `net.sh --help` used to answer "no device reachable".
-case "${1:-}" in -h|--help|help) sed -n '2,14p' "$0"; exit 0 ;; esac
+case "${1:-}" in -h|--help|help) sed -n '2,15p' "$0"; exit 0 ;; esac
 
 find_adb() {
   local c
@@ -188,7 +189,7 @@ print(s.get("urlFromDevice") or s.get("url") or "")
 # http:// server, and for https:// the layers above TCP are checked from THIS COMPUTER and labelled as
 # such — a handshake or a certificate failing with the port wide open is the server's fault, and that
 # is the case a TCP-only check calls "reachable".
-PROBE_OUT=""; PREFIX=""; PKG=""; WHO="the device's shell user"
+PROBE_OUT=""; HTTP_STATUS=""; PREFIX=""; PKG=""; NOT_ASKED=""; WHO="the device's shell user"
 
 # scheme, host, port and path of a url, one line, in that order.
 parse_url() {
@@ -205,80 +206,185 @@ print(u.scheme or "http", u.hostname, u.port or (443 if u.scheme == "https" else
 
 # Ask AS THE APP when it is debuggable: the shell user's network is not the app's. Measured on API 37:
 # the shell connected to 10.0.2.2 while the app's own uid timed out on the same address.
+# When it can't, NOT_ASKED says why: `absent` (not installed) or `release` (not debuggable).
 as_the_app() {
-  PREFIX=""; PKG=""; WHO="the device's shell user"
-  local pkg
+  PREFIX=""; PKG=""; NOT_ASKED=""; WHO="the device's shell user"
+  local pkg listed
   pkg=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1] or "{}").get("package", ""))' "$(config android)")
   if [ -n "$pkg" ] && "$ADB" shell run-as "$pkg" id 2>&1 | grep -q "uid="; then
     PREFIX="run-as $pkg "; PKG="$pkg"; WHO="the app ($pkg)"
+  elif [ -n "$pkg" ] && listed=$("$ADB" shell pm list packages "$pkg" 2>/dev/null | tr -d '\r'); then
+    PKG="$pkg"; NOT_ASKED="absent"
+    # The whole line: `pm` takes a prefix, and com.x also lists com.x.debug.
+    if printf '%s\n' "$listed" | grep -Fx "package:$pkg" >/dev/null; then NOT_ASKED="release"; fi
   fi
 }
 
-have_nc() { [ -n "$("$ADB" shell command -v nc | tr -d '\r')" ]; }
+# One command on the device's shell: 0 or 1 as it ended, its first line in PROBE_OUT — and 2 when no
+# answer came back at all. adb losing the device fails like everything else does, and `error: device
+# offline` was printed as the proof that the app was offline: only the device writes the `exit=`.
+on_device() {
+  local out
+  out=$("$ADB" shell "$1; echo exit=\$?" 2>&1 | tr -d '\r') || true
+  PROBE_OUT="${out%exit=*}"; PROBE_OUT="${PROBE_OUT%%$'\n'*}"
+  case "$out" in
+    *exit=0) PROBE_OUT=""; return 0 ;;
+    *exit=*) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+have_nc() { on_device "command -v nc"; }
+
+adb_lost() {
+  echo "⚠️ adb stopped answering (${PROBE_OUT:-no output}): nothing about $1 was checked. Reconnect the device" >&2
+  echo "   (\`adb devices\`; over Wi-Fi, airplane mode cuts adb too) and run this again." >&2
+}
 
 # Layers 1-2: can a connection be opened at all? toybox `nc` exits 0 when it connects and 1 with the
 # reason otherwise — measured: refused, no route, timeout, unknown host (that last one is the DNS layer
 # answering). The reason, when there is one, is left in PROBE_OUT.
-tcp_probe() {
-  local out
-  out=$("$ADB" shell "${PREFIX}nc -w 5 -q 1 $1 $2 </dev/null; echo exit=\$?" 2>&1 | tr -d '\r')
-  if [ "${out##*exit=}" = "0" ]; then PROBE_OUT=""; return 0; fi
-  PROBE_OUT=$(printf '%s' "${out%exit=*}" | head -1)
-  return 1
+tcp_probe() { on_device "${PREFIX}nc -w 5 -q 1 $1 $2 </dev/null"; }
+
+# The same from the device's shell, leaving what the app's probe said alone.
+shell_probe() { ( PREFIX=""; tcp_probe "$1" "$2" ); }
+
+# Android 17 keeps an app that targets API 37 off the local network until ACCESS_LOCAL_NETWORK is granted,
+# and the connection just times out (developer.android.com, "Local network permission"). Prints what is
+# wrong with the permission when that is what blocks this address; fails when it is anything else.
+local_network_block() {
+  "$ADB" shell "getprop ro.build.version.sdk; dumpsys package $PKG" 2>/dev/null | python3 -c '
+import ipaddress, re, sys
+dump = sys.stdin.buffer.read().decode(errors="replace")
+try:
+    host = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    sys.exit(1)                               # a name: nobody here knows which address the app gets
+local = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16")
+# The device too: before 17 the permission does not exist, so it is never granted, and blocks nothing.
+device, target = re.match(r"(\d+)", dump), re.search(r"targetSdk=(\d+)", dump)
+permission = "android.permission.ACCESS_LOCAL_NETWORK"
+if (not (device and target) or min(int(device[1]), int(target[1])) < 37 or permission + ": granted=true" in dump
+        or not any(host in ipaddress.ip_network(net) for net in local)):
+    sys.exit(1)
+print("not granted" if permission in dump else "not declared")
+' "$1"
 }
 
-# Layer 3: does anything on that port speak HTTP? Prints the status code, and nothing when the port
-# stays silent. `printf … | nc` on its own loses the exchange: stdin closes at once and the connection
-# goes down before the answer arrives — through `adb reverse` the request never even reached the server
-# (measured). Keeping stdin open for a few seconds brings the status line back, in both directions.
+# Layer 3: does anything on that port speak HTTP? Leaves the status code in HTTP_STATUS — empty when it
+# does not — and the first line that came back in PROBE_OUT. `printf … | nc` on its own loses the
+# exchange: stdin closes at once and the connection goes down before the answer arrives — through
+# `adb reverse` the request never even reached the server (measured). Keeping stdin open for a few seconds
+# brings the status line back, in both directions.
 http_probe() {
-  local host=$1 port=$2 path=$3 script
+  local host=$1 port=$2 path=$3 script out
   case "$path" in *[!A-Za-z0-9._~/%=?\&+-]*) path="/" ;; esac
   # The path is inside a `printf` format: `/a%20b` was read as a directive and reached the server mangled.
   path=$(printf '%s' "$path" | sed 's/%/%%/g')
   script="(printf \"GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n\"; sleep 3) | nc -w 8 $host $port"
-  if [ -n "$PKG" ]; then script="run-as $PKG sh -c '$script'"; fi
-  "$ADB" shell "$script" 2>&1 | tr -d '\r' | sed -n 's|^HTTP/[0-9.]* *\([0-9][0-9][0-9]\).*|\1|p' | head -1
+  if [ -n "$PREFIX" ]; then script="run-as $PKG sh -c '$script'"; fi
+  # `|| true`: `nc` ending badly after the answer, or instead of it, ended the whole script here without a
+  # word (`set -e`). Only the first lines are kept: the body can be anything, an image too.
+  out=$("$ADB" shell "$script" 2>&1 | LC_ALL=C sed -n '1,20{s/[^ -~]//g;p;}') || true
+  PROBE_OUT="${out%%$'\n'*}"
+  HTTP_STATUS=$(printf '%s\n' "$out" | sed -n 's|^HTTP/[0-9.]* *\([0-9][0-9][0-9]\).*|\1|p' | head -1) || true
 }
 
 # Layers 3-4 for https, from here, because the device has no TLS client. A 401 or a 404 proves TLS and
 # HTTP just as well as a 200: what is being asked is whether the server answers, not whether we are
 # allowed in.
+#
+# An issuer this computer does not know is this computer's answer, not the app's: a debug build can trust
+# a private CA. So the certificate is then checked against itself — its dates and its name are the
+# server's to get right whoever signed it — and the exit is 3.
 tls_http_from_here() {
   python3 - "$1" <<'PY'
-import sys, urllib.error, urllib.request
-try:
-    with urllib.request.urlopen(sys.argv[1], timeout=8) as r:
-        print(r.status); sys.exit(0)
-except urllib.error.HTTPError as e:
-    print(e.code); sys.exit(0)
-except urllib.error.URLError as e:
-    text = str(getattr(e, "reason", e))
-    if "SSL" in text.upper() or "CERTIFICATE" in text.upper():
-        print("refused the handshake — %s" % text); sys.exit(1)
-    print("no answer from here — %s" % text); sys.exit(2)
-except Exception as e:                      # a bad url, a redirect loop: not the device's fault
-    print("no answer from here — %s" % e); sys.exit(2)
+import socket, ssl, sys, urllib.error, urllib.request
+from urllib.parse import urlsplit
+
+UNKNOWN_ISSUER = (18, 19, 20, 21)      # self-signed, or no chain to anything trusted here
+PARTIAL_CHAIN = 0x80000                # X509_V_FLAG_PARTIAL_CHAIN; `ssl` only names it since 3.10
+
+
+def trusting(**anchors):
+    context = ssl.create_default_context(**anchors)
+    # Python 3.13 also turns away a CA for its form (no key identifier): the answer must not depend on
+    # which python3 this computer has.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return context
+
+
+def ask(context):
+    try:
+        with urllib.request.urlopen(sys.argv[1], timeout=8, context=context) as r:
+            return r.status, None
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except urllib.error.URLError as e:
+        return None, e.reason
+    except Exception as e:             # a bad url, a redirect loop: not the device's fault
+        return None, e
+
+
+def unknown_issuer(why):
+    return getattr(why, "verify_code", None) in UNKNOWN_ISSUER
+
+
+code = 0
+status, why = ask(trusting())
+if unknown_issuer(why):
+    code = 3
+    u = urlsplit(sys.argv[1])
+    look = ssl.create_default_context()
+    look.check_hostname, look.verify_mode = False, ssl.CERT_NONE
+    try:
+        with socket.create_connection((u.hostname, u.port or 443), 8) as s:
+            with look.wrap_socket(s, server_hostname=u.hostname) as t:
+                itself = trusting(cadata=t.getpeercert(True))
+        itself.verify_flags |= PARTIAL_CHAIN
+        status, why = ask(itself)
+    except OSError as e:
+        why = e
+if status is not None:
+    print(status); sys.exit(code)
+text = str(why)
+if ("SSL" in text.upper() or "CERTIFICATE" in text.upper()) and not unknown_issuer(why):
+    print("refused the handshake — %s" % text); sys.exit(1)
+print("no answer from here — %s" % text); sys.exit(2)
 PY
 }
 
 reach() {
-  local url fields scheme host port path layers out status rc ok
+  local url fields scheme host port path layers out rc shell names block
   url="$(server_url "$1")"
   [ -n "$url" ] || { echo "reach: no url given and no server.url in qa.config.json" >&2; return 2; }
   fields=$(parse_url "$url") || return 2
   read -r scheme host port path <<EOF
 $fields
 EOF
-  if ! have_nc; then
+  have_nc && rc=0 || rc=$?
+  if [ "$rc" = 1 ]; then
     echo "reach: the device has no nc, so the server cannot be checked from it (which is not the same as unreachable)" >&2
     return 2
   fi
+  [ "$rc" = 0 ] || { adb_lost "$host:$port"; return 2; }
   as_the_app
-  ok=0
-  if tcp_probe "$host" "$port"; then
-    ok=1
-  elif [ -n "$PREFIX" ] && "$ADB" shell "nc -w 5 -q 1 $host $port </dev/null" >/dev/null 2>&1; then
+  case "$NOT_ASKED" in
+    absent)
+      # The shell's answer used to close the setup gate with exit 0, before there was any app to ask.
+      echo "NOT PROVEN: $PKG is not installed on this device, so nothing was asked as the app. Install the build" >&2
+      echo "   under test, then run this again (\`android.package\` in qa.config.json is the name it looks for)." >&2
+      return 2 ;;
+    release)
+      echo "note: NOT PROVEN as the app — $PKG is installed but not debuggable, so it cannot be asked from its own" >&2
+      echo "   side (\`run-as\`). This is what the device's shell sees, and the app's network can differ: use a debug" >&2
+      echo "   build, or read the app's own traffic (LOG) or what it stored (STORE)." >&2 ;;
+  esac
+  tcp_probe "$host" "$port" && rc=0 || rc=$?
+  shell=1; names=""
+  if [ "$rc" = 1 ] && [ -n "$PREFIX" ]; then shell_probe "$host" "$port" && shell=0 || shell=$?; fi
+  if [ "$rc" = 2 ] || [ "$shell" = 2 ]; then adb_lost "$host:$port"; return 2; fi
+  if [ "$shell" = 0 ]; then
     # The shell reaches it and the app does not. That is either the app being blocked — or `run-as`
     # being unable to resolve ANY name, which is not the same thing at all. Measured on an API 37
     # emulator during a campaign: a control name failed from `run-as` exactly like the test server,
@@ -287,20 +393,27 @@ EOF
     # defect (R8). So ask the control before accusing anyone.
     case "$PROBE_OUT" in
       *"No address associated"*|*"unknown host"*|*"Name or service not known"*|*"name resolution"*)
-        if ! "$ADB" shell "${PREFIX}nc -w 5 -q 1 ${QA_CONTROL_HOST:-android.com} 80 </dev/null" >/dev/null 2>&1; then
+        if ( tcp_probe "${QA_CONTROL_HOST:-android.com}" 80 ); then
+          names=", and the app resolves other names fine"
+        else
           echo "note: NOT PROVEN as the app — \`run-as $PKG\` resolves no name on this device (the control" >&2
           echo "   ${QA_CONTROL_HOST:-android.com} fails the same way), so nothing about the app's own network can be read" >&2
           echo "   from here. Reporting what the device's shell sees; to prove it as the app, read its traffic (LOG)" >&2
           echo "   or what it stored (STORE)." >&2
           PREFIX=""; PKG=""; WHO="the device's shell user"
-          ok=1                      # the shell probe above already succeeded
+          rc=0                      # the shell probe above already succeeded
         fi ;;
     esac
   fi
-  if [ "$ok" != 1 ]; then
+  if [ "$rc" != 0 ]; then
     echo "⚠️ $WHO cannot connect to $host:$port (${PROBE_OUT:-no answer}). The computer reaching it proves nothing." >&2
-    if [ -n "$PREFIX" ] && "$ADB" shell "nc -w 5 -q 1 $host $port </dev/null" >/dev/null 2>&1; then
-      echo "   The device's shell DOES reach it, and the app resolves other names fine: the app's own network rules" >&2
+    if [ "$shell" = 0 ] && block=$(local_network_block "$host"); then
+      echo "   The device's shell DOES reach it. Android 17 blocks local-network addresses for this app: it targets" >&2
+      echo "   API 37 or later and ACCESS_LOCAL_NETWORK is $block. If users point the app at a server on their own" >&2
+      echo "   network, this is a finding, not a setup problem. \`adb reverse tcp:$port tcp:$port\` with" >&2
+      echo "   http://127.0.0.1:$port gets the campaign going, and hides it." >&2
+    elif [ "$shell" = 0 ]; then
+      echo "   The device's shell DOES reach it$names: the app's own network rules" >&2
       echo "   block that address. For a server on this computer, use \`adb reverse tcp:$port tcp:$port\` and" >&2
       echo "   http://127.0.0.1:$port in the app (measured)." >&2
     else
@@ -318,14 +431,20 @@ EOF
          echo "   An open port is not the server answering: fix the certificate or the handshake before reading" >&2
          echo "   anything the app does with that server." >&2
          return 1 ;;
+      3) layers="$layers · TLS+HTTP $out, checked from THIS COMPUTER, which does not know who signed the certificate
+   — NOT PROVEN for the app: with a private CA its build trusts it works; with a server that does not send its
+   intermediate certificate it fails. Read the app's own traffic (LOG) to tell" ;;
       *) layers="$layers · TLS+HTTP NOT PROVEN ($out) — only the open port is proven" ;;
     esac
   else
-    status=$(http_probe "$host" "$port" "$path")
-    if [ -n "$status" ]; then
-      layers="$layers · HTTP $status from the server"
+    http_probe "$host" "$port" "$path"
+    if [ -n "$HTTP_STATUS" ]; then
+      layers="$layers · HTTP $HTTP_STATUS from the server"
     else
-      echo "⚠️ $host:$port takes a connection from $WHO but answers no HTTP. An open port is not a server:" >&2
+      out="${PROBE_OUT:-silence}"
+      have_nc && rc=0 || rc=$?
+      if [ "$rc" = 2 ]; then adb_lost "HTTP on $host:$port"; return 2; fi
+      echo "⚠️ $host:$port takes a connection from $WHO but answers no HTTP ($out). An open port is not a server:" >&2
       echo "   a dangling \`adb reverse\` accepts the connection with nothing behind it (measured). Check what is" >&2
       echo "   listening on the other end before trusting an online or an offline result." >&2
       return 1
@@ -338,16 +457,24 @@ EOF
 # VPN, or anything on the device itself still answers with the radios off — and a test driven against
 # one of those is not an offline test. Ask from the app's side before printing the word.
 offline_check() {
-  local url fields scheme host port path
+  local url fields scheme host port path rc shell=1
   url="$(server_url "")"
   [ -n "$url" ] || return 0
   fields=$(parse_url "$url") || return 0
   read -r scheme host port path <<EOF
 $fields
 EOF
-  have_nc || { echo "   (not checked from the app's side: the device has no nc)" >&2; return 0; }
-  as_the_app
-  if ! tcp_probe "$host" "$port"; then
+  have_nc && rc=0 || rc=$?
+  if [ "$rc" = 1 ]; then echo "   (not checked from the app's side: the device has no nc)" >&2; return 0; fi
+  if [ "$rc" = 0 ]; then
+    as_the_app
+    tcp_probe "$host" "$port" && rc=0 || rc=$?
+    # The app's probe failing proves nothing while the shell still connects: `run-as` can resolve no name
+    # at all, and can be blocked from an address the shell reaches (both measured, see reach).
+    if [ "$rc" = 1 ] && [ -n "$PREFIX" ]; then shell_probe "$host" "$port" && shell=0 || shell=$?; fi
+  fi
+  if [ "$rc" = 2 ] || [ "$shell" = 2 ]; then adb_lost "the app being offline"; return 1; fi
+  if [ "$rc" = 1 ] && [ "$shell" = 1 ]; then
     echo "   and $WHO cannot reach $host:$port either (${PROBE_OUT:-no answer}) — offline for the app too"
     return 0
   fi
@@ -357,6 +484,12 @@ EOF
       echo "   internet. Offline against a fake server is a fine test; say which one the report means." >&2
       return 0 ;;
   esac
+  if [ "$rc" = 1 ]; then
+    echo "⚠️ airplane mode is on and $WHO cannot connect to $host:$port (${PROBE_OUT:-no answer}), but the device's" >&2
+    echo "   shell still does: offline is NOT PROVEN for the app. Cut that path too (a VPN, the LAN, an \`adb" >&2
+    echo "   reverse\` port), or check in the app's own traffic (LOG) that nothing goes out." >&2
+    return 1
+  fi
   echo "⚠️ airplane mode is on, but $WHO still reaches $host:$port — this is NOT offline for the app" >&2
   echo "   (a VPN, a server on the device or the LAN, or an \`adb reverse\` port). Cut that path too, or say in the" >&2
   echo "   report which server the \"offline\" test was talking to." >&2
@@ -435,5 +568,5 @@ case "${1:-status}" in
   reach)
     reach "${2:-}"
     ;;
-  *) sed -n '2,14p' "$0"; exit 2 ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
 esac
