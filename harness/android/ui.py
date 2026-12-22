@@ -1696,11 +1696,14 @@ def scrambled_copy(con, read):
 
         def one(m):
             c = m.group()
-            if len(c) > 1:                                   # a key, null, an escape: not a character of the secret
+            if m.group("keep"):
                 return c
             n = next(turn)
             return str((int(c) + n % 8) % 9 + 1) if c in "0123456789" else chr(97 + (ord(c) - 97 + 1 + n % 25) % 26)
-        return re.sub(r'\\*"[^"\\]*\\*"\s*:|\b(?:true|false|null)\b|\\+(?:u[0-9a-fA-F]{4}|.)|[^\s"{}\[\],:]', one, value)
+        # Kept: a key, a number's sign, point and exponent, true/false/null, an escape. Without them the copy
+        # is no JSON at all, and the query fails.
+        return re.sub(r'(?P<keep>\\*"[^"\\]*\\*"\s*:|(?<=\d)(?:[eE][+-]?|\.)(?=\d)|-(?=\d)|\b(?:true|false|null)\b'
+                      r'|\\+(?:u[0-9a-fA-F]{4}|.))|[^\s"{}\[\],:]', one, value)
 
     def mask(text):
         return replace_in_json(text, other_characters)

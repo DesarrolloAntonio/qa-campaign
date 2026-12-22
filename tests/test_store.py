@@ -345,6 +345,12 @@ class Queries(StoreCase):
         self.assertIn(f"dark | {len(text)}",
                       self.answers("select json_extract(json,'$.theme') t, length(json) n from cache where json like '%\"n\":12,  %'"))
 
+    def test_a_number_under_a_secret_key_leaves_the_json_readable(self):
+        self.table("create table cache(id integer, json text)",
+                   ("insert into cache values (1, ?)", ('{"refreshInterval":-1.5e3,"pins":[-2.5,true],"theme":"dark"}',)))
+        self.assertIn("dark | <hidden> | <hidden>", self.answers(
+            "select json_extract(json,'$.theme') t, json_extract(json,'$.refreshInterval') r, json_extract(json,'$.pins[0]') p from cache"))
+
     def test_bytes_are_counted_not_printed(self):
         # WorkManager's `input` holds a worker's token in clear beside its key. `file` refuses binary too.
         self.table("create table workspec(id text, input blob)",
