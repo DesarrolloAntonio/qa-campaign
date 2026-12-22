@@ -24,6 +24,7 @@ on the allow-list.
     STUB_HTTP_EXIT              exit code of that probe (0)
     STUB_LOST_AT                adb loses the device at the first command containing this, and for good
     STUB_PACKAGE_DUMP           what `dumpsys package <pkg>` prints; unset = nothing
+    STUB_SDK                    `getprop ro.build.version.sdk` (37), asked in the same command as that dump
     STUB_RUNAS=yes|no           is the app debuggable (`run-as <pkg> id`)
     STUB_EMU                    what the emulator console answers (`OK`, `KO: …`)
     STUB_DENSITY                `wm density` output; empty = unreadable
@@ -146,6 +147,9 @@ if "nc -w" in cmd:
     if "echo exit=" in cmd:
         out(f"exit={code}", 0)
     out("", int(code))
+if cmd.startswith("getprop ro.build.version.sdk; "):
+    print(env("STUB_SDK", "37"))
+    cmd = cmd.split("; ", 1)[1]
 if cmd.startswith("dumpsys package"):
     out(env("STUB_PACKAGE_DUMP", ""))
 if cmd.startswith("dumpsys connectivity"):

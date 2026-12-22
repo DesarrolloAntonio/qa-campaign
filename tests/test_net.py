@@ -259,7 +259,7 @@ class LocalNetworkPermission(Case):
     """Android 17: an app that targets API 37 needs ACCESS_LOCAL_NETWORK for an address on the LAN, and
     without it the connection just times out."""
 
-    def reach(self, url="http://192.168.1.50:8085", target=37, declared=True, granted=False, **over):
+    def reach(self, url="http://192.168.1.50:8085", target=37, declared=True, granted=False, sdk=37, **over):
         permission = "android.permission.ACCESS_LOCAL_NETWORK"
         dump = (f"  Package [{PKG}] (1a2b3c):\n    versionCode=1 minSdk=26 targetSdk={target}\n"
                 "    requested permissions:\n      android.permission.INTERNET\n"
@@ -268,7 +268,7 @@ class LocalNetworkPermission(Case):
                 + (f"    User 0: installed=true\n      runtime permissions:\n        {permission}: "
                    f"granted={str(granted).lower()}, flags=[ USER_SET]\n" if declared else ""))
         r = self.run_net("reach", url, STUB_NC_APP=1, STUB_NC_APP_ERR="nc: connect: Connection timed out",
-                         STUB_NC_EXIT=0, STUB_PACKAGE_DUMP=dump, **over)
+                         STUB_NC_EXIT=0, STUB_SDK=sdk, STUB_PACKAGE_DUMP=dump, **over)
         self.assertEqual(1, r.returncode, r.stdout + r.stderr)
         return r
 
@@ -282,7 +282,8 @@ class LocalNetworkPermission(Case):
                 self.assertSaid(r, "a finding")
 
     def test_nothing_else_is_blamed_on_that_permission(self):
-        for how in ({"target": 36}, {"granted": True}, {"url": "http://203.0.113.9:8085"},
+        # An older Android does not know the permission, so it is never granted there, and blocks nothing.
+        for how in ({"target": 36}, {"sdk": 36}, {"granted": True}, {"url": "http://203.0.113.9:8085"},
                     {"url": "http://qa.example.com:8085"}):
             with self.subTest(str(how)):
                 r = self.reach(**how)

@@ -253,7 +253,7 @@ shell_probe() { ( PREFIX=""; tcp_probe "$1" "$2" ); }
 # and the connection just times out (developer.android.com, "Local network permission"). Prints what is
 # wrong with the permission when that is what blocks this address; fails when it is anything else.
 local_network_block() {
-  "$ADB" shell dumpsys package "$PKG" 2>/dev/null | python3 -c '
+  "$ADB" shell "getprop ro.build.version.sdk; dumpsys package $PKG" 2>/dev/null | python3 -c '
 import ipaddress, re, sys
 dump = sys.stdin.buffer.read().decode(errors="replace")
 try:
@@ -261,9 +261,10 @@ try:
 except ValueError:
     sys.exit(1)                               # a name: nobody here knows which address the app gets
 local = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16")
-target = re.search(r"targetSdk=(\d+)", dump)
+# The device too: before 17 the permission does not exist, so it is never granted, and blocks nothing.
+device, target = re.match(r"(\d+)", dump), re.search(r"targetSdk=(\d+)", dump)
 permission = "android.permission.ACCESS_LOCAL_NETWORK"
-if (not target or int(target[1]) < 37 or permission + ": granted=true" in dump
+if (not (device and target) or min(int(device[1]), int(target[1])) < 37 or permission + ": granted=true" in dump
         or not any(host in ipaddress.ip_network(net) for net in local)):
     sys.exit(1)
 print("not granted" if permission in dump else "not declared")
