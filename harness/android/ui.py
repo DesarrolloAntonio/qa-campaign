@@ -491,29 +491,95 @@ def clickable_ancestor(n):
 # ── actions ──────────────────────────────────────────────────────────────────────────────────────
 
 
-def ensure_tappable(sel, n, index=0, within=None):
-    """Scrolls the node away from the system bars before tapping it.
+def system_bars(h):
+    """(y below the status bar, y above the gesture bar): between them a tap reaches the app."""
+    return int(h * 0.035), int(h * 0.94)
+
+
+def refuse_under_keyboard(what, x, y):
+    # The dump still lists nodes the keyboard covers: a tap meant for "Create" typed a "g" into a
+    # field, twice (measured). Same for the stylus pill over a nav rail.
+    for x1, y1, x2, y2 in ime_rects():
+        if x1 <= x < x2 and y1 <= y < y2:
+            raise SystemExit(f"refusing: {what} @({x},{y}) is under the keyboard — a touch there types instead. "
+                             "`hide-keyboard` first.")
+
+
+def refuse_no_size(sel, n):
+    # Not seen on a device, only possible: a WebView may list what is below the fold with empty bounds, and
+    # the "centre" of nothing is a corner of the screen.
+    if n.w <= 0 or n.h <= 0:
+        raise SystemExit(f"refusing: {sel!r} has no size ([{n.x1},{n.y1}][{n.x2},{n.y2}]) — it is in the tree but not on "
+                         "the screen. `scroll-to` it first.")
+
+
+def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False):
+    """The match to tap and the control that takes its click — scrolled away from the system bars first,
+    and then both read again.
 
     An element whose centre falls in the gesture bar (bottom) or the status bar (top) gets its tap
     delivered to the SYSTEM, not the app, and the control looks dead. Measured on a real campaign;
     it is indistinguishable from a genuinely dead button. The zones are a fraction of the height,
     which is a guess that has held on every device tried so far.
     """
+    matched = found[index or 0]
+    n = clickable_ancestor(matched)
+    refuse_no_size(sel, n)
     w, h = screen_size()
-    bottom_zone, top_zone = int(h * 0.94), int(h * 0.035)
+    top_zone, bottom_zone = system_bars(h)
     _, cy = n.center
     if top_zone < cy < bottom_zone:
-        return n
+        return matched, n
     direction = 1 if cy >= bottom_zone else -1
-    shell("input", "swipe", str(w // 2), str(int(h * 0.6 + 300 * direction)),
-          str(w // 2), str(int(h * 0.6 - 300 * direction)), "250")
+    start = int(h * 0.6 + 300 * direction)
+    # Before the swipe, not after it: with a keyboard up the swipe itself started on the keys.
+    refuse_under_keyboard(shown(n) or sel, *n.center)
+    refuse_under_keyboard(f"the swipe that would clear {shown(n) or sel} of the system bar", w // 2, start)
+    shell("input", "swipe", str(w // 2), str(start), str(w // 2), str(int(h * 0.6 - 300 * direction)), "250")
     time.sleep(0.7)
     # Re-pick INSIDE the same scope: a plain pick after scrolling would take the first match on the
     # whole screen — another card's Delete.
-    found = find_in(sel, within, dump())
-    if len(found) <= index:
+    after = dump()
+    again = find_in(sel, within, after)
+    if len(again) <= (index or 0):
         raise SystemExit(f"NOT found after scrolling it clear of the system bars: {sel!r}" + (f" in {within!r}" if within else ""))
-    return clickable_ancestor(found[index])
+    # Even so, a place in the list means nothing once rows left or came in: `--index 7` was the next item's
+    # Delete, and the first match was a row that had come in above. The WHOLE tree is compared, because with
+    # rows of one height another item lands on exactly the same bounds; a bar that does not scroll is still
+    # itself.
+    if [where(x) for x in after] != [where(x) for x in nodes]:
+        counted = index is not None and not (within and len(again) == len(found))
+        came_in_above = index is None and direction < 0 and not allow_any and len({id(clickable_ancestor(m)) for m in again}) > 1
+        if counted or came_in_above:
+            raise SystemExit(
+                f"refusing: {sel!r} was under a system bar, and the screen moved to clear it, so which one "
+                f"{'--index ' + str(index) if counted else 'the first match'} is has changed. Nothing was tapped: `dump` again, "
+                "and name the item (`--in`) or its new place."
+            )
+    return again[index or 0], clickable_ancestor(again[index or 0])
+
+
+def where(n):
+    return n.text, n.desc, n.rid, n.cls, n.x1, n.y1, n.x2, n.y2
+
+
+def press_point(sel, matched, n):
+    """
+    Where to press `n` so that `n` takes it: its centre, unless another control sits there. `tap "text=<title>"`
+    climbed to the card, pressed the card's centre and hit the Delete in the middle of it, printing the
+    title (seen on a made-up tree, not on a device). Then the point is the match's own centre, or the free one nearest the middle.
+    """
+    inner = [c for c in walk_desc(n) if c.clickable]
+    if not any(c.x1 <= n.center[0] < c.x2 and c.y1 <= n.center[1] < c.y2 for c in inner):
+        return n.center
+    top, bottom = system_bars(screen_size()[1])
+    grid = sorted(((i, j) for i in range(1, 8) for j in range(1, 8)), key=lambda p: abs(p[0] - 4) + abs(p[1] - 4))
+    for x, y in [matched.center] + [(n.x1 + n.w * i // 8, n.y1 + n.h * j // 8) for i, j in grid]:
+        if (n.x1 <= x < n.x2 and n.y1 <= y < n.y2 and top < y < bottom
+                and not any(c.x1 <= x < c.x2 and c.y1 <= y < c.y2 for c in inner)):
+            return x, y
+    raise SystemExit(f"refusing: other controls cover {sel!r} ({', '.join(described(c) for c in inner[:3])}), so a tap on it "
+                     "presses one of them. Name the one you mean.")
 
 
 def shown(n):
@@ -664,7 +730,6 @@ def tap(sel, index=None, long=False, expect=None, within=None, allow_any=False):
     # error message ({"ok":false…}) before the button, and the tap printed a normal line (measured).
     # It used to take the first and warn — which is how "Delete" hits the wrong Delete and the run
     # still reads green. It refuses now: `--index N` names one, `--any` takes the first on purpose.
-    matched = found[index or 0]
     targets, labels = [], []
     for m in found:
         t = clickable_ancestor(m)
@@ -679,18 +744,11 @@ def tap(sel, index=None, long=False, expect=None, within=None, allow_any=False):
                              "Narrow the selector, name one with --index N, or --any to take the first.")
         print(f"note: {sel!r}{where} is {len(targets)} different controls ({listed}) — --any took the first",
               file=sys.stderr)
-    n = clickable_ancestor(matched)
-    n = ensure_tappable(sel, n, index or 0, within)
+    matched, n = ensure_tappable(sel, nodes, found, index, within, allow_any)
+    refuse_no_size(sel, n)
     refuse_a_stand_in(sel, matched, n)
-    x, y = n.center
-    # The dump still lists nodes the keyboard covers: a tap meant for "Create" typed a "g" into a
-    # field, twice (measured). Same for the stylus pill over a nav rail.
-    for x1, y1, x2, y2 in ime_rects():
-        if x1 <= x < x2 and y1 <= y < y2:
-            raise SystemExit(
-                f"refusing: {shown(n) or sel} @({x},{y}) is under the keyboard — a tap there types instead. "
-                "`hide-keyboard` (or `scroll-to`) first."
-            )
+    x, y = press_point(sel, matched, n)
+    refuse_under_keyboard(shown(n) or sel, x, y)
     if long:
         shell("input", "swipe", str(x), str(y), str(x), str(y), "800")
     else:
@@ -759,9 +817,16 @@ def wait(sel, timeout=15.0, gone=False):
 
 def scroll_to(sel, direction="down", max_swipes=12):
     w, h = screen_size()
+    # The scrollable runs on under the keyboard, and a swipe that starts on the keys types or does nothing.
+    keys = ime_rects(h=h)
+    floor = min(y1 for _, y1, _, _ in keys) if is_keyboard(keys, w, h) else h
+    unseen = ""
     for i in range(max_swipes + 1):
         nodes = dump()
         found = find(sel, nodes)
+        if found and all(n.w <= 0 or n.h <= 0 for n in found):
+            unseen = " It is in the tree with no size: listed, but never on the screen."
+        found = [n for n in found if n.w > 0 and n.h > 0]
         if found:
             n = found[0]
             print(f"found after {i} swipes: {n.label()} [{n.x1},{n.y1}][{n.x2},{n.y2}]")
@@ -769,27 +834,50 @@ def scroll_to(sel, direction="down", max_swipes=12):
         scrollables = sorted((n for n in nodes if n.scrollable), key=lambda n: n.w * n.h, reverse=True)
         area = scrollables[0] if scrollables else None
         cx = area.center[0] if area else w // 2
-        top = (area.y1 if area else 0) + (area.h if area else h) // 4
-        bottom = (area.y1 if area else 0) + 3 * (area.h if area else h) // 4
+        y1, y2 = (area.y1, min(area.y2, floor)) if area else (0, floor)
+        if floor < h and y2 - y1 < h // 10:
+            raise SystemExit("the keyboard covers what would be scrolled — `hide-keyboard` first")
+        top, bottom = y1 + (y2 - y1) // 4, y1 + 3 * (y2 - y1) // 4
         a, b = (bottom, top) if direction == "down" else (top, bottom)
         shell("input", "swipe", str(cx), str(a), str(cx), str(b), "350")
         time.sleep(0.6)
-    raise SystemExit(f"NOT found after {max_swipes} swipes ({direction}): {sel!r}")
+    raise SystemExit(f"NOT found after {max_swipes} swipes ({direction}): {sel!r}.{unseen}")
 
 
 def clear_field(sel=None, n=80, expect=None):
-    """Clears a field: tap, jump to the end, delete `n` characters in ONE `input` call
-    (one `input` call per key costs ~1 s each: 40 deletes were half a minute). With no selector, the
-    FOCUSED field — like `type`, which needs none (the asymmetry cost a campaign a round trip)."""
+    """Clears a field: tap, jump to the end, delete what it holds (at least `n` characters) in ONE `input`
+    call (one `input` call per key costs ~1 s each: 40 deletes were half a minute), and READ IT AGAIN. With no
+    selector, the FOCUSED field — like `type`, which needs none (the asymmetry cost a campaign a round trip).
+
+    It used to send 80 deletes and say "cleared": 40 characters of a longer note stayed, and the `type` that
+    followed passed its own check, because its text was in there too."""
     if sel:
         tap(sel, expect=expect)
+        time.sleep(0.4)
     else:
         nodes = check_expected(expect) or dump()
         if not any(x.focused for x in nodes):
             raise SystemExit("no focused field to clear — pass a selector")
-    shell("input", "keyevent", "KEYCODE_MOVE_END")
-    shell("input", "keyevent", *(["KEYCODE_DEL"] * n))
-    print(f"cleared: {sel or 'the focused field'}")
+    name = sel or "the focused field"
+    box = focused_field(dump())
+    for _ in range(3):
+        before = box.text if box is not None else ""
+        # Both ways: MOVE_END is the end of the LINE, and the lines after it survive a DEL. (Not measured on a
+        # device.) 1000 at most, or the command line gets too long for the device's shell.
+        count = max(n, min(len(before), 1000))
+        shell("input", "keyevent", "KEYCODE_MOVE_END", *["KEYCODE_DEL"] * count, *["KEYCODE_FORWARD_DEL"] * count)
+        box = focused_field(dump())
+        left = box.text if box is not None else ""
+        if not left:
+            print(f"cleared: {name}" + ("" if box is not None else " (no focused text field to read it back from)"))
+            return
+        if left == before:
+            # An empty field dumps its HINT as its text, so what deleting does not change is not a leftover.
+            says = f"{len(left)} characters" if box.password else repr(left)
+            print(f"cleared: {name} — it still shows {says}, which deleting does not change: its hint, or a field that "
+                  "refuses deletion")
+            return
+    raise SystemExit(f"NOT cleared: {len(left)} characters are still in {name} after 3 rounds of deleting. `clear` again.")
 
 
 def watch(seconds, sel=None):
@@ -890,8 +978,11 @@ def keyboard_state():
     if vis.group(1) != "true":
         return "none"
     w, h = screen_size()
-    area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in ime_rects(out, h))
-    return "keyboard" if area >= 0.15 * w * h else "small"
+    return "keyboard" if is_keyboard(ime_rects(out, h), w, h) else "small"
+
+
+def is_keyboard(rects, w, h):
+    return sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in rects) >= 0.15 * w * h
 
 
 def ime_rects(out=None, h=None):

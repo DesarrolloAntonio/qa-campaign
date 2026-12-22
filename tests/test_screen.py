@@ -45,6 +45,12 @@ class Screen(Case):
     def ui(self, xml, *args, **over):
         return self.run_ui(*args, STUB_DUMP=self.with_dump(xml), **over)
 
+    def fresh(self):
+        """The same device, before anything was sent to it."""
+        for name in ("device_state.json", "adb.log"):
+            if os.path.exists(os.path.join(self.dir, name)):
+                os.remove(os.path.join(self.dir, name))
+
     def passes(self, r):
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
 
@@ -148,7 +154,7 @@ class InsideOneItem(Screen):
 
     def test_the_items_own_control_is_still_taken(self):
         for name, build in LISTS.items():
-            open(self.log, "w").close()
+            self.fresh()
             self.passes(self.ui(build(rows(deletes2=True)), "tap", "desc=Delete", *IN))
             self.assertEqual(["970 650"], self.taps(), name)
 
@@ -201,6 +207,167 @@ class InsideOneItem(Screen):
             r = self.ui(screen(n("View", FULL, items, scrollable="true")), "assert", "desc=Delete", *IN, "--absent")
             self.refuses(r, "is not inside the same item as")
             self.assertNotIn("ok:", r.stdout, name)
+
+
+def card(y1, y2, *inner, **attrs):
+    return n("View", (40, y1, 1040, y2), *inner, clickable="true", **attrs)
+
+
+def middle_delete(y1, y2):
+    return n("Button", (380, y1, 700, y2), desc="Delete", clickable="true")
+
+
+def items(first_y, *numbers):
+    """A list of 300 px rows, each with its own Delete, starting at `first_y`."""
+    return screen(n("RecyclerView", FULL, *[row(f"QA_Item{i}", first_y + 300 * k) for k, i in enumerate(numbers)],
+                    scrollable="true"))
+
+
+KEYBOARD = "isVisible=true\n  touchable region=SkRegion((0,1500,1080,2300)(0,2300,1080,2400))"
+PILL = "isVisible=true\n  touchable region=SkRegion((900,1000,1080,1400))"
+
+
+class WhereATapLands(Screen):
+    def scrolled(self, before, after, *args):
+        return self.ui(before, "tap", *args, STUB_DUMP_AFTER_SWIPE=self.with_dump(after, "after.xml"))
+
+    def test_an_index_is_not_carried_over_a_scroll(self):
+        # Clearing the gesture bar scrolled two rows away, and index 7 was then another item's Delete — on the
+        # very same bounds, since the rows are of one height.
+        r = self.scrolled(items(20, *range(1, 9)), items(20, *range(3, 11)), "desc=Delete", "--index", "7")
+        self.assertEqual([], self.taps(), "index 7 is another item now")
+        self.refuses(r, "moved")
+
+    def test_a_row_that_came_in_above_is_not_the_one_that_was_named(self):
+        # One Delete on screen, under the status bar; the swipe down brings QA_Item2 in above it.
+        one = screen(n("RecyclerView", FULL, n("LinearLayout", (0, 0, 1080, 150), delete(10, 150)), scrollable="true"))
+        r = self.scrolled(one, items(200, 2, 3), "desc=Delete")
+        self.assertEqual([], self.taps(), "the first Delete is QA_Item2's now")
+        self.refuses(r, "moved")
+        self.fresh()
+        self.passes(self.scrolled(one, items(200, 2, 3), "desc=Delete", "--any"))
+
+    def test_the_only_match_under_the_gesture_bar_is_still_tapped_after_the_scroll(self):
+        # Rows come in BELOW it, so the first match is the same one.
+        bottom = screen(n("RecyclerView", FULL, n("LinearLayout", (0, 2200, 1080, 2400), delete(2260, 2400)), scrollable="true"))
+        r = self.scrolled(bottom, items(1600, 8, 9), "desc=Delete")
+        self.passes(r)
+        self.assertEqual(["970 1750"], self.taps())
+
+    def test_an_item_named_with_in_is_still_found_after_the_scroll(self):
+        r = self.scrolled(items(200, *range(1, 9)), items(-100, *range(2, 10)), "desc=Delete", "--in", "text=QA_Item8")
+        self.passes(r)
+        self.assertEqual(["970 1850"], self.taps())
+        self.fresh()
+        r = self.scrolled(items(200, *range(1, 9)), items(-100, *range(2, 10)), "desc=Delete", "--in", "text=QA_Item8", "--index", "0")
+        self.assertEqual(["970 1850"], self.taps(), "an index inside the item is not the screen's: " + r.stderr)
+
+    def test_an_index_on_a_bar_that_does_not_scroll_is_still_tapped(self):
+        bar = screen(text("Home", (0, 100, 300, 200), clickable="true"), text("Home", (0, 2290, 300, 2390), clickable="true"))
+        self.passes(self.ui(bar, "tap", "text=Home", "--index", "1"))
+        self.assertEqual(["150 2340"], self.taps())
+
+    def test_a_title_is_not_a_way_to_press_the_button_in_the_middle_of_its_card(self):
+        # The card's centre is the inner button: "tap: QA_Item1", and Delete was pressed.
+        xml = screen(card(200, 800, text("QA_Item1", (80, 320, 560, 380)), middle_delete(440, 560)))
+        self.passes(self.ui(xml, "tap", "text=QA_Item1"))
+        self.assertEqual(["320 350"], self.taps(), "the title, which is what was named")
+
+    def test_nor_after_a_scroll(self):
+        def at(y):
+            return screen(card(y, y + 300, text("QA_Item1", (80, y + 20, 560, y + 80)), middle_delete(y + 90, y + 210)))
+        self.passes(self.scrolled(at(2150), at(1550), "text=QA_Item1"))
+        self.assertEqual(["320 1600"], self.taps())
+
+    def test_a_card_that_carries_its_own_label_is_tapped_where_it_has_no_button(self):
+        xml = screen(card(200, 800, middle_delete(440, 560), desc="QA_Item1"))
+        self.passes(self.ui(xml, "tap", "desc=QA_Item1"))
+        x, y = map(int, self.taps()[0].split())
+        self.assertTrue(40 <= x < 1040 and 200 <= y < 800, "inside the card")
+        self.assertFalse(380 <= x < 700 and 440 <= y < 560, "and not on its Delete")
+
+    def test_a_card_its_buttons_cover_whole_is_refused(self):
+        xml = screen(card(200, 800, n("Button", (40, 200, 1040, 800), desc="Play", clickable="true"), desc="QA_Item1"))
+        self.refuses(self.ui(xml, "tap", "desc=QA_Item1"), "Play")
+        self.assertNoInput()
+
+    def test_a_node_with_no_size_is_not_tapped_and_nothing_is_scrolled_for_it(self):
+        # Unproven on a device: a WebView may list what is below the fold with empty bounds.
+        for bounds in ((42, 2400, 1038, 2400), (0, 0, 0, 0)):
+            xml = screen(n("WebView", FULL, n("CheckBox", bounds, text="Accept terms", clickable="true"), scrollable="true"))
+            r = self.ui(xml, "tap", "text=Accept terms")
+            self.assertNoInput(f"{bounds} is nowhere on the screen")
+            self.refuses(r, "no size")
+
+    def test_scroll_to_keeps_going_past_a_node_with_no_size(self):
+        def web(bounds):
+            return screen(n("WebView", FULL, n("CheckBox", bounds, text="Accept terms"), scrollable="true"))
+        r = self.ui(web((42, 2400, 1038, 2400)), "scroll-to", "text=Accept terms",
+                    STUB_DUMP_AFTER_SWIPE=self.with_dump(web((42, 1900, 1038, 2000)), "after.xml"))
+        self.passes(r)
+        self.assertSaid(r, "found after 1 swipes")
+
+
+class UnderTheKeyboard(Screen):
+    """The tree lists what the keyboard covers, and a gesture that starts on the keys types."""
+    LIST = screen(n("ScrollView", (0, 100, 1080, 2400), text("a", (0, 200, 900, 300)), scrollable="true"))
+
+    def test_scroll_to_swipes_above_the_keyboard(self):
+        self.ui(self.LIST, "scroll-to", "text=Zed", "--max", "1", STUB_IME=KEYBOARD)
+        starts = [int(c.split()[4]) for c in self.swipes()]
+        self.assertTrue(starts and all(y < 1500 for y in starts), f"the keys start at y=1500: {self.swipes()}")
+
+    def test_a_stylus_pill_does_not_shorten_the_swipe(self):
+        self.ui(self.LIST, "scroll-to", "text=Zed", "--max", "0", STUB_IME=PILL)
+        with_pill = self.swipes()
+        self.fresh()
+        self.ui(self.LIST, "scroll-to", "text=Zed", "--max", "0")
+        self.assertEqual(self.swipes(), with_pill)
+
+    def test_a_button_behind_the_keyboard_is_refused_before_anything_is_swiped(self):
+        for bounds in ((0, 2230, 1080, 2290), (0, 2300, 1080, 2400)):      # under the keys; under the strip below them
+            xml = screen(n("Button", bounds, text="Save", clickable="true"))
+            r = self.ui(xml, "tap", "text=Save", STUB_IME=KEYBOARD)
+            self.assertNoInput(f"{bounds}: the swipe itself starts on the keys")
+            self.refuses(r, "hide-keyboard")
+
+
+def field(shown="{{FIELD}}", **attrs):
+    return screen(n("EditText", (40, 400, 1040, 900), text=shown, clickable="true", focused="true", **attrs))
+
+
+class Clearing(Screen):
+    """`clear` said "cleared" without reading the field, and `type` then found its text inside the leftovers."""
+
+    def left(self, **over):
+        r = self.ui(field(), "dump", **over)
+        return r.stdout
+
+    def test_a_long_text_is_cleared_whole(self):
+        note = {"STUB_FIELD": "QA_Note " * 15}
+        self.passes(self.ui(field(), "clear", **note))
+        self.assertNotIn("QA_Note", self.left(**note))
+
+    def test_every_line_is_cleared(self):
+        note = {"STUB_FIELD": "QA_Line1\nQA_Line2\nQA_Line3"}
+        self.passes(self.ui(field(), "clear", **note))
+        self.assertNotIn("QA_Line", self.left(**note))
+
+    def test_a_field_that_still_holds_text_is_not_cleared(self):
+        r = self.ui(field(), "clear", STUB_FIELD="QA_Note " * 15, STUB_FIELD_KEYS=10)
+        self.refuses(r, "NOT cleared")
+
+    def test_a_hint_is_not_text_that_was_left_behind(self):
+        # An empty field dumps its hint as its text.
+        for held in ("", "My Title"):
+            self.fresh()
+            r = self.ui(field(), "clear", STUB_FIELD=held, STUB_HINT="Title")
+            self.passes(r)
+            self.assertSaid(r, "hint")
+
+    def test_a_password_left_in_the_field_is_not_printed(self):
+        r = self.ui(field("QAsecret", password="true"), "clear")
+        self.assertNotIn("QAsecret", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
