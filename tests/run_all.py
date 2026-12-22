@@ -8,7 +8,7 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-JOBS = int(os.environ.get("QA_TEST_JOBS") or min(os.cpu_count() or 1, 3))
+JOBS = int(os.environ.get("QA_TEST_JOBS") or min(os.cpu_count() or 1, 6))
 
 
 def cases(suite):

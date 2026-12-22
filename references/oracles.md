@@ -81,6 +81,11 @@ system settings, and what happens when it is taken away between runs. Revoking o
 (R9) — drive it that way, and use `tap --any-app` for the system dialog, which belongs to the OS, not
 the app.
 
+**The local network is a permission too, from Android 17**: an app that targets API 37 and connects to an
+address on the user's own network (a self-hosted server, a printer) times out until `ACCESS_LOCAL_NETWORK`
+is granted. `adb reverse` and `127.0.0.1` hide it, so test that flow, granted and denied, against a LAN
+address on a real phone *(from Android's documentation; not driven in a campaign)*.
+
 ## The tool is the first suspect (R8)
 
 When your tooling reports a defect, **its first suspect is itself**.
