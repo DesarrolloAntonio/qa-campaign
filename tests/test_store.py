@@ -1,0 +1,312 @@
+"""The STORE and LOG oracles, and the claim on a device: what they print, what they hide, what they refuse.
+
+Every hiding test also names an ordinary value that must still print: an oracle that hides the evidence
+is as useless as one that prints the credential.
+"""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import unittest
+
+from harness import Case, PKG, UI
+
+
+class StoreCase(Case):
+    def setUp(self):
+        super().setUp()
+        self.data = os.path.join(self.dir, "appdata")
+        for folder in ("databases", "files", "shared_prefs"):
+            os.makedirs(os.path.join(self.data, folder))
+
+    def env(self, **over):
+        over.setdefault("STUB_DATA", self.data)
+        return super().env(**over)
+
+    def put(self, rel, content):
+        path = os.path.join(self.data, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(content if isinstance(content, bytes) else content.encode())
+
+    def table(self, script, *rows, name="app.db"):
+        """Run `script`, then insert each `(sql, values)`."""
+        con = sqlite3.connect(os.path.join(self.data, "databases", name))
+        con.executescript(script)
+        for sql, values in rows:
+            con.execute(sql, values)
+        con.commit()
+        con.close()
+
+    def sql(self, sql, db="app.db"):
+        return self.run_ui("db", db, sql)
+
+    def answers(self, sql, db="app.db"):
+        r = self.sql(sql, db)
+        self.assertEqual(0, r.returncode, sql + "\n" + r.stderr)
+        return r.stdout
+
+    def file(self, content, rel="files/store.txt"):
+        self.put(rel, content)
+        r = self.run_ui("file", rel)
+        self.assertEqual(0, r.returncode, r.stderr)
+        return r.stdout
+
+    def applog(self, *messages, pid=4242, name="app.log", tag="Tag"):
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as fh:
+            for i, m in enumerate(messages):
+                fh.write(f"11-21 10:00:{i:02}.000  {pid}  {pid} D {tag}     : {m}\n")
+        return path
+
+    def logged(self, *messages):
+        """What `log` prints for these messages, without the headers."""
+        r = self.run_ui("log", STUB_PID=4242, STUB_APPLOG=self.applog(*messages))
+        self.assertEqual(0, r.returncode, r.stderr)
+        return [line.split(": ", 1)[1] for line in r.stdout.splitlines()]
+
+    def hiding(self, *texts, inline=False):
+        """hide_secrets_in_text on each text, in one process."""
+        code = ("import json, sys; sys.path.insert(0, %r); import ui; "
+                "print(json.dumps([ui.hide_secrets_in_text(t, inline=%r) for t in json.load(sys.stdin)]))"
+                % (os.path.dirname(UI), inline))
+        r = subprocess.run([sys.executable, "-c", code], input=json.dumps(texts), capture_output=True,
+                           text=True, env=self.env())
+        self.assertEqual(0, r.returncode, r.stderr)
+        return json.loads(r.stdout)
+
+    def assertHides(self, cases, inline=False):
+        """{text: (the secrets in it, the ordinary words that must still print)}"""
+        for (text, (secrets, kept)), out in zip(cases.items(), self.hiding(*cases, inline=inline)):
+            for secret in secrets.split():
+                self.assertNotIn(secret, out, f"printed from {text!r}")
+            self.assertIn("<hidden>", out, text)
+            for word in kept.split():
+                self.assertIn(word, out, f"an ordinary value is gone from {text!r}")
+
+    def assertUntouched(self, *texts, inline=False):
+        self.assertEqual(list(texts), self.hiding(*texts, inline=inline))
+
+
+class LogLines(StoreCase):
+    """R11 on the shapes a log line really has."""
+
+    def test_a_secret_behind_an_innocent_key_is_hidden(self):
+        # `https`, `failed` and `body` took the rest of the word as their value, and the scan went on after it.
+        out = "\n".join(self.logged("--> GET https://api.example.com/v1/me?token=SEC01&page=2",
+                                    "Login failed: password=SEC02 for ana",
+                                    "connecting to https://ana:SEC03@db.example.com:5432/x"))
+        for secret in ("SEC01", "SEC02", "SEC03"):
+            self.assertNotIn(secret, out)
+        for word in ("api.example.com/v1/me?token=", "page=2", "Login failed: password=", "for ana",
+                     "https://ana:", "@db.example.com:5432/x"):
+            self.assertIn(word, out)
+
+    def test_every_place_a_url_carries_a_credential_is_hidden(self):
+        self.assertHides({
+            "open url=https://h.example.com/cb#access_token=SEC1&state=7": ("SEC1", "h.example.com/cb state=7"),
+            "GET https://h.example.com/x;jsessionid=SEC1?page=2": ("SEC1", "h.example.com/x"),
+            "POST https://h.example.com/f?_csrf_token=SEC1&page=2": ("SEC1", "page=2"),
+            "dsn postgres://ana:SEC1@SEC2@h.example.com/x": ("SEC1 SEC2", "ana h.example.com/x"),
+        }, inline=True)
+
+    def test_a_url_with_no_credential_prints_whole(self):
+        # Inside a URL a colon is a port: `https://auth.example.com:8443/v1` is not `auth: 8443/v1`.
+        self.assertUntouched("--> GET https://auth.example.com:8443/v1/items?page=2",
+                             "<-- 401 https://example.com/oauth/token: 12ms",
+                             "GET https://example.com:8080/items?mail=ana@example.com",
+                             '{"url":"https://example.com:8080","mail":"ana@example.com"}',
+                             "Uploading: 3 of 7, author=ana, count: 3",
+                             inline=True)
+
+    def test_a_quoted_value_or_key_is_hidden(self):
+        # console.log, a Python dict and logfmt: the JSON rule wants a double-quoted key, the in-line one no quote.
+        self.assertHides({
+            "{ user: 'ana', token: 'SEC1 SEC2' }": ("SEC1 SEC2", "'ana'"),
+            "{'user': 'ana', 'token': 'SEC1'}": ("SEC1", "'ana'"),
+            'refresh token="SEC1 SEC2" user=ana': ("SEC1 SEC2", "user=ana"),
+            "{ user: 'ana', tokens: { access: 'SEC1', refresh: 'SEC2' }, page: 2 }": ("SEC1 SEC2", "'ana' page: 2"),
+            'refresh token="SEC1 SEC2': ("SEC1 SEC2", "refresh"),
+        }, inline=True)
+
+    def test_a_label_that_ends_in_a_colon_does_not_take_the_next_field(self):
+        self.assertUntouched('{"label":"Password:","hint":"8 characters"}',
+                             "{ label: 'Password:', hint: '8 characters' }", '{"label":"Token: "}', inline=True)
+
+    def test_a_token_that_is_null_or_empty_shows_as_it_is(self):
+        # After a logout `token=null` read as `<hidden>`, the same as a session left behind.
+        self.assertUntouched("Session(user=ana, token=null)", "Loading(session=null)", "token=None, user=ana",
+                             "[token=null]", '{"accessToken":null,"user":null}', '{"tokens":[],"session":{},"n":1}',
+                             '{"tokens":[ ],"session":{ }}', '{"user":"{\\"token\\":null}"}', "authorization=null, user=ana",
+                             "token='' user=ana", inline=True)
+        self.assertEqual('{"accessToken":null,"user":null}\n', self.file('{"accessToken":null,"user":null}'))
+        self.assertHides({"Session(user=ana, token=nullSEC1)": ("nullSEC1", "ana"),
+                          "Session(user=ana, token=SEC1)": ("SEC1", "ana")}, inline=True)
+
+    def test_a_password_with_punctuation_is_hidden_to_its_end(self):
+        self.assertHides({
+            "Login(user=ana, password=ab,SEC1!)": ("SEC1", "ana"),
+            "Login(password=ab,SEC1;x, user=ana)": ("SEC1", "user=ana"),
+            "password=ab;SEC1}SEC2\"SEC3'SEC4 for ana": ("SEC1 SEC2 SEC3 SEC4", "for ana"),
+        }, inline=True)
+
+    def test_what_follows_a_password_still_prints(self):
+        out = self.hiding("password=ab&user=ana", '{"msg":"password=ab","user":"ana"}', "{password=ab,user=ana}",
+                          "Login(password=ab) ok", inline=True)
+        self.assertEqual(["password=<hidden>&user=ana", '{"msg":"password=<hidden>","user":"ana"}',
+                          "{password=<hidden>,user=ana}", "Login(password=<hidden>) ok"], out)
+
+
+class NestedSecrets(StoreCase):
+    """A secret key's value is not always the string right after it."""
+
+    def test_a_header_kept_as_a_name_and_a_value_is_hidden(self):
+        # What an HTTP inspector stores: the key is `value`, and the word that says so is beside it.
+        self.assertHides({
+            '[{"name":"Authorization","value":"Bearer SEC1"},{"name":"Accept","value":"json"}]': ("SEC1", "Accept json"),
+            '[{"value":"SEC1","name":"Cookie"},{"value":"json","name":"Accept"}]': ("SEC1", "Accept json"),
+            '{"name":"Authorization","enabled":true,"value":"Bearer SEC1"}': ("SEC1", "enabled"),
+            '{"h":"[{\\"name\\":\\"Authorization\\",\\"value\\":\\"Bearer SEC1\\"}]","n":7}': ("SEC1", '"n":7'),
+        })
+        self.assertUntouched('[{"name":"Accept","value":"json"},{"name":"theme","value":"dark"}]')
+
+    def test_a_string_set_under_a_secret_name_is_hidden(self):
+        out = self.file('<map>\n    <set name="auth_tokens">\n        <string>SEC1</string>\n'
+                        '        <string>SEC2</string>\n    </set>\n    <set name="seen">\n'
+                        '        <string>intro</string>\n    </set>\n    <set name="cookies">\n    </set>\n</map>')
+        self.assertNotIn("SEC", out)
+        self.assertIn('<set name="auth_tokens"><hidden></set>', out)
+        self.assertIn("<string>intro</string>", out)
+        self.assertIn('<set name="cookies">\n    </set>', out, "an empty set stays empty: a logout can be checked")
+
+    def test_an_object_under_a_secret_key_is_hidden_inside_a_string_too(self):
+        self.assertHides({
+            '{"user":"{\\"pins\\":{\\"a\\":\\"SEC1\\",\\"b\\":[\\"SEC2\\"]},\\"theme\\":\\"dark\\"}","n":7}': ("SEC1 SEC2", 'dark "n":7'),
+            '{"a":"{\\"b\\":\\"{\\\\\\"pin\\\\\\":\\\\\\"SEC1\\\\\\",\\\\\\"theme\\\\\\":\\\\\\"dark\\\\\\"}\\"}"}': ("SEC1", "dark"),
+            '{"user":"{\\"token\\":\\"SEC1\\\\\\"SEC2\\",\\"theme\\":\\"dark\\"}"}': ("SEC1 SEC2", "dark"),
+        })
+
+    def test_an_object_cut_before_it_closes_is_hidden_to_the_end(self):
+        # logcat drops what does not fit in ~4000 bytes, so the closing brace may never come.
+        self.assertHides({'{"n":7,"pins":{"user":"SEC1","truck":"SEC2': ("SEC1 SEC2", '"n":7'),
+                          '{"n":7,"password":"SEC1 SEC2': ("SEC1 SEC2", '"n":7')})
+
+    def test_json_printed_over_several_log_lines_is_hidden(self):
+        out = self.logged("{", '  "user": "ana",', '  "tokens": {', '    "access": "SEC1",', '    "refresh": "SEC2"',
+                          "  },", '  "theme": "dark"', "}", "saved 3 items")
+        self.assertNotIn("SEC", "\n".join(out))
+        self.assertEqual(9, len(out), "a line hidden is still a line")
+        self.assertIn("ana", out[1])
+        self.assertIn("dark", out[6])
+        self.assertEqual("saved 3 items", out[8])
+
+    def test_a_cut_line_does_not_hide_the_lines_after_it(self):
+        out = self.logged('{"pins":{"user":"SEC1', "<-- END HTTP", '{"items":[1,2]}', "Refreshing session:", "saved 3 items")
+        self.assertNotIn("SEC", out[0])
+        self.assertEqual(["<-- END HTTP", '{"items":[1,2]}', "Refreshing session:", "saved 3 items"], out[1:])
+
+    def test_an_xml_entity_does_not_cut_a_password(self):
+        out = self.file('<map><string name="password">ab&lt;SEC1&amp;SEC2</string>'
+                        '<string name="note">1 &lt; 2</string>'
+                        '<string name="user">{&quot;sessionId&quot;:&quot;SEC3&quot;,&quot;theme&quot;:&quot;dark&quot;}</string></map>')
+        self.assertNotIn("SEC", out)
+        self.assertIn("1 < 2", out)
+        self.assertIn('"theme":"dark"', out)
+
+
+class OwnWords(StoreCase):
+    """`android.secretKeys`: the words that are credentials in this product."""
+
+    def own(self, words, **android):
+        self.write_config(android={"package": PKG, "secretKeys": words, **android})
+
+    def test_a_listed_word_is_found_however_the_name_is_written(self):
+        # They were compared with the PARTS of a name, so a compound word never matched anything.
+        self.own(["personalNumber", "nfcCardId", "idnummer"])
+        out = self.logged("personalNumber=SEC1 nfcCardId=SEC2 idNummer=SEC3 id_nummer=SEC4 orderNumber=77")
+        self.assertNotIn("SEC", out[0])
+        self.assertIn("orderNumber=77", out[0])
+        self.table("create table driver(name text, personalNumber text)",
+                   ("insert into driver values (?, ?)", ("ana", "SEC5")))
+        self.assertIn("ana | <hidden>", self.answers("select * from driver"))
+
+    def test_a_short_listed_word_matches_whole_parts_only(self):
+        self.own(["nfc", "tan"])
+        out = self.logged("nfcId=SEC1 tan=SEC2 standing=high distance=12")
+        self.assertNotIn("SEC", out[0])
+        self.assertIn("standing=high distance=12", out[0])
+
+    def test_a_list_setting_written_as_a_string_is_refused(self):
+        # "nfc" became n, f and c; "phone" became five letters, and the managed phone was rotated.
+        self.own("nfc")
+        r = self.run_ui("log", STUB_PID=4242, STUB_APPLOG=self.applog("nfc=SEC1"))
+        self.assertNotIn("SEC1", r.stdout)
+        self.assertSaid(r, "`android.secretKeys`")
+        self.assertSaid(r, '["nfc"]')
+        self.write_config(managedDevices="phone")
+        r = self.run_ui("rotate", "1")
+        self.assertNotEqual(0, r.returncode, r.stdout)
+        self.assertSaid(r, "`managedDevices`")
+        self.assertEqual([], self.adb_calls(), "refused while the config is read, so no device was asked anything")
+
+    def test_a_managed_device_that_matches_nothing_is_said(self):
+        self.write_config(managedDevices=["Phone"])
+        self.assertSaid(self.run_ui("claim"), "'Phone' in `managedDevices`")
+        for fine in ("phone", "emulator-5554"):
+            self.write_config(managedDevices=[fine])
+            self.assertNotIn("managedDevices", self.run_ui("claim").stderr)
+
+
+class Processes(StoreCase):
+    """LOG and crashes: whose lines were read, and whose were not."""
+
+    PS = f"PID NAME\n4242 {PKG}\n5555 {PKG}:sync\n77 {PKG}.other\n"
+
+    def test_a_leak_in_the_apps_other_process_is_read(self):
+        # Only the first pid was read: `log --grep token` said "no log lines" over a token in `:sync`.
+        logs = {"STUB_APPLOG_4242": self.applog("main ok"), "STUB_APPLOG_77": self.applog("not ours", pid=77, name="o.log"),
+                "STUB_APPLOG_5555": self.applog("upload token=SEC1 item=7", pid=5555, name="s.log")}
+        r = self.run_ui("log", "--grep", "token", STUB_PID=4242, STUB_PS=self.PS, **logs)
+        self.assertIn("upload token=<hidden> item=7", r.stdout, r.stderr)
+        r = self.run_ui("log", STUB_PID=4242, STUB_PS=self.PS, **logs)
+        self.assertIn("main ok", r.stdout)
+        self.assertNotIn("not ours", r.stdout)
+        self.assertSaid(r, f"5555 {PKG}:sync")
+        r = self.run_ui("log", "--grep", "nothing-like-it", STUB_PID=4242, STUB_PS=self.PS, **logs)
+        self.assertSaid(r, "no log lines matching 'nothing-like-it'")
+        self.assertSaid(r, f"5555 {PKG}:sync")
+
+    def test_two_processes_are_printed_in_the_order_things_happened(self):
+        a = self.applog("a0", "a1", "a2")
+        b = os.path.join(self.dir, "b.log")
+        with open(b, "w") as fh:
+            fh.write("11-21 10:00:00.500  5555  5555 D Tag     : b0\n11-21 10:00:01.500  5555  5555 D Tag     : b1\n")
+        r = self.run_ui("log", STUB_PID=4242, STUB_PS=self.PS, STUB_APPLOG_4242=a, STUB_APPLOG_5555=b)
+        self.assertEqual(["a0", "b0", "a1", "b1", "a2"], [x.split(": ")[1] for x in r.stdout.splitlines()])
+
+    def test_only_the_service_running_is_running(self):
+        r = self.run_ui("log", STUB_PS=f"PID NAME\n5555 {PKG}:sync\n",
+                        STUB_APPLOG_5555=self.applog("sync ok", pid=5555))
+        self.assertIn("sync ok", r.stdout, r.stderr)
+        self.assertSaid(self.run_ui("log"), "is not running")
+
+    def test_a_prefix_that_is_two_apps_is_refused_before_it_is_believed(self):
+        # `dump` refused it; `crashes` reported the other app's crash as this one's, and `launch` its screen.
+        self.write_config(android={"package": PKG, "packagePrefix": "com.example"})
+        two = {"STUB_PACKAGES": "com.example.app,com.example.other"}
+        crash = ("E AndroidRuntime: FATAL EXCEPTION: main\nE AndroidRuntime: Process: com.example.other, PID: 9")
+        for cmd, over in ((("crashes",), {"STUB_CRASHES": crash}), (("crashes",), {}),
+                          (("launch",), {"STUB_FRONT": "com.example.other"}),
+                          (("key", "enter"), {"STUB_FRONT": "com.example.other"})):
+            r = self.run_ui(*cmd, **two, **over)
+            self.assertSaid(r, "matches 2 installed packages")
+            self.assertNotIn("FATAL", r.stdout)
+        self.assertEqual([], [c for c in self.adb_calls() if "monkey" in c or "keyevent" in c])
+        r = self.run_ui("crashes", STUB_CRASHES=crash.replace(".other", ".app"))
+        self.assertEqual(1, r.returncode, "with one app installed the prefix still answers: " + r.stderr)
+        self.assertIn("FATAL", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

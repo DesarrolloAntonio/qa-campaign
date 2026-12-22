@@ -46,6 +46,8 @@ once `devices` lists anything, refuses any device that is not on the list.
 """
 import argparse
 import datetime
+import fcntl
+import functools
 import hashlib
 import html
 import os
@@ -133,6 +135,14 @@ if APP_PKGS and DEFAULT_PKG and DEFAULT_PKG not in APP_PKGS:
 _PREFIX_OK = False
 
 
+def config_list(value, key):
+    """A setting that guards something is a list or a refusal: `"managedDevices": "phone"` became the set
+    of its letters, matched nothing, and the managed phone was rotated without a word (measured)."""
+    if value and not isinstance(value, list):
+        raise SystemExit(f"`{key}` in {CONFIG_PATH} must be a list — write {json.dumps([value])}, not {json.dumps(value)}")
+    return [str(v) for v in value or []]
+
+
 def is_app(pkg):
     """Does a node's package belong to the app under test?"""
     if APP_PKGS:
@@ -165,7 +175,7 @@ DEVICE_TMP = "/data/local/tmp"
 # Devices that are not the campaign's to alter — a managed work phone, someone's own phone. Aliases or
 # serials. Commands that change device-wide settings or clear shared buffers refuse on them unless
 # --allow-device-change: the harness used to assume every test device was disposable (measured).
-MANAGED = set(CONFIG.get("managedDevices") or [])
+MANAGED = set(config_list(CONFIG.get("managedDevices"), "managedDevices"))
 DEVICE_CHANGING = ("rotate", "size", "demo", "clear-crashes")
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
@@ -788,31 +798,61 @@ def state(sel, expect=None):
 LOG_HEADER_RE = re.compile(r"^(\S+ \S+\s+\d+\s+\d+ [VDIWEFA] .*?: )(.*)$")
 
 
+def app_processes(pkg):
+    """pid → name of every process of the app. A service can run in one of its own (`pkg:sync`), and `pidof`
+    gave the main one only: a token logged there came back as "no log lines" (seen on the stub)."""
+    found = {pid: pkg for pid in shell("pidof", pkg, check=False).split()}
+    for line in shell("ps", "-A", "-o", "PID,NAME", check=False).splitlines():
+        pid, _, name = line.strip().partition(" ")
+        name = name.strip()
+        if pid.isdigit() and (name == pkg or name.startswith(pkg + ":")):
+            found[pid] = name
+    return found
+
+
 def app_log(pkg, lines=300, grep=None):
     """
-    The log of the app's RUNNING process, with secret-looking values hidden (keys, JWTs, and the
+    The log of the app's RUNNING processes, with secret-looking values hidden (keys, JWTs, and the
     project's own `android.secretKeys`). A campaign's first P0 lived in logcat, and reading it by hand
     printed a real NFC card id into the transcript and cleared the phone's log with `logcat -c`
     (measured). This reads, filters by the app's pid, hides, and never clears.
     """
-    pids = shell("pidof", pkg, check=False).split()
-    if not pids:
+    processes = app_processes(pkg)
+    if not processes:
         raise SystemExit(f"{pkg} is not running — launch it first: `log` reads the running process only")
-    out = adb("logcat", f"--pid={pids[0]}", "-t", str(lines))
+    read, streams = [], {}
+    for pid in processes:
+        stamp = ""
+        for line in adb("logcat", f"--pid={pid}", "-t", str(lines)).splitlines():
+            # Hide inside the message only: the "Tag : " header reads like "key: value", and a tag named
+            # RtrSession hid the word after it (measured here, on a fake log, before shipping).
+            m = LOG_HEADER_RE.match(line)
+            head, message = m.groups() if m else ("", line)
+            stamp = head[:18] or stamp
+            read.append((stamp, head, message))
+    read.sort(key=lambda entry: entry[0])                    # stable: one process keeps its own order
+    for i, (_, head, _) in enumerate(read):
+        streams.setdefault(head[18:], []).append(i)
+    messages = [message for _, _, message in read]
+    for same_tag in streams.values():
+        # JSON printed over several lines has its secret key on one line and the value on another.
+        joined = hide_json(LINE_BREAK.join(messages[i] for i in same_tag))
+        for i, message in zip(same_tag, joined.split(LINE_BREAK)):
+            messages[i] = hide_secrets_in_text(message, inline=True)
     shown_any = False
-    for line in out.splitlines():
-        # Hide inside the message only: the "Tag : " header reads like "key: value", and a tag named
-        # RtrSession hid the word after it (measured here, on a fake log, before shipping).
-        head = LOG_HEADER_RE.match(line)
-        shown = (head.group(1) + hide_secrets_in_text(head.group(2), inline=True)) if head else hide_secrets_in_text(line, inline=True)
+    for (_, head, _), message in zip(read, messages):
+        shown = head + message
         # Filter AFTER hiding: grepping the raw line let `--grep <the secret>` confirm a value by
         # whether anything came back (audit). Grepping by key name still works on the hidden text.
         if grep and grep.lower() not in shown.lower():
             continue
         print(shown)
         shown_any = True
+    who = f"pid {next(iter(processes))}" if len(processes) == 1 else ", ".join(f"{p} {n}" for p, n in processes.items())
     if not shown_any:
-        print(f"(no log lines{' matching ' + repr(grep) if grep else ''} from pid {pids[0]})", file=sys.stderr)
+        print(f"(no log lines{' matching ' + repr(grep) if grep else ''} from {who})", file=sys.stderr)
+    elif len(processes) > 1:
+        print(f"(read, {lines} lines each: {who})", file=sys.stderr)
 
 
 def keyboard_state():
@@ -1325,64 +1365,172 @@ SECRET_JOINED = ("apikey", "privatekey", "accesskey", "secretkey", "encryptionke
                  "password", "passwd", "passphrase", "passcode", "secret", "token", "credential",
                  "sessionid", "sessid")
 # Project words that are credentials HERE — an NFC card id that signs a driver in, an employee number.
-SECRET_PARTS |= {w.lower() for w in (CONFIG.get("android", {}).get("secretKeys") or [])}
+# A listed word is looked for in the whole name with its separators taken out: compared with the parts
+# only, `personalNumber` or `idnummer` could never match anything (measured). Three letters or fewer still
+# match a whole part only — `tan` sits inside `distance`.
+OWN_WORDS = {re.sub(r"[\W\d_]", "", w.lower()) for w in config_list(ANDROID.get("secretKeys"), "android.secretKeys")} - {""}
+SECRET_PARTS |= OWN_WORDS
+SECRET_JOINED += tuple(w for w in OWN_WORDS if len(w) > 3)
 JWT_RE = re.compile(r"eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}")
-ESCAPED_JSON_RE = re.compile(r'\\"(?P<key>[^"\\]+)\\"\s*:\s*(?P<val>\\"(?:[^"\\]|\\[^"])*?\\"|[^,}\]\s\\]+)')
 # A value that looks random: 32+ characters mixing lower case, upper case and digits (base64 / opaque
 # session ids). Hex-only hashes and UUIDs don't match, so ids and checksums stay readable.
 TOKEN_SHAPE_RE = re.compile(r"(?<![\w\-/.])(?=[A-Za-z0-9_\-+/]*[a-z])(?=[A-Za-z0-9_\-+/]*[A-Z])(?=[A-Za-z0-9_\-+/]*\d)[A-Za-z0-9_\-+/]{32,}={0,2}(?![\w\-/.])")
 HIDDEN = "<hidden>"
 
 
-def looks_secret(name):
-    flat = re.sub(r"[^a-z]", "", name.lower())
+@functools.lru_cache(maxsize=4096)                          # a JSON column asks about the same keys on every row
+def secret_words(name):
+    """The words that make a name look like a credential's; none for an ordinary one."""
+    flat = re.sub(r"[\W\d_]", "", name.lower())
     parts = {p.lower() for p in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", re.sub(r"[_\-.\s]+", " ", name))}
     # Plurals too: a project listed `pin` as its secret word and the log printed `"pins": {…}`
     # (measured). One trailing "s" only — nothing else about the word changes.
     parts |= {p[:-1] for p in parts if p.endswith("s")}
-    return bool(parts & SECRET_PARTS) or any(j in flat for j in SECRET_JOINED)
+    return frozenset(parts & SECRET_PARTS) | {j for j in SECRET_JOINED if j in flat}
 
 
-def hide_secret_containers(text):
-    """Hides a whole `{…}` or `[…]` whose KEY is secret-looking.
+def looks_secret(name):
+    return bool(secret_words(name))
 
-    Key-by-key masking misses the values inside: a log line carried `"pins":{"user":…,"truck":…}` and
-    printed every pin in clear, because the inner keys are innocent words (measured). Whatever is
-    under a secret key is secret, however deep.
+
+def holds_nothing(value):
+    """Empty, a flag or a null: not a secret, and hiding it makes a logout read like a session left behind.
+    The brackets after it are the line's (`Session(user=ana, token=null)`)."""
+    value = value.strip("\\\"' \t\r\n")
+    return (not value or value.rstrip(")]}.") in ("true", "false", "null", "None")
+            or re.fullmatch(r"\{\s*\}|\[\s*\]", value) is not None)
+
+
+# `app_log` joins the messages of one tag with this, so JSON printed over several lines is read as one.
+LINE_BREAK = "\x1e"
+JSON_KEY_RE = re.compile(r'(?P<q>\\*")(?P<key>[^"\\]+)(?P=q)\s*:\s*')
+JSON_NAME_AFTER_RE = re.compile(r'[^{}\[\]]{0,2000}?\\*"(?:name|key)\\*"\s*:\s*\\*"(?P<name>[^"\\]+)')
+JSON_TOKEN_RE = re.compile(r'''\\*["']|[\[\]{}\x1e]''')
+JSON_BARE_RE = re.compile(r'[^,}\]\s\\"<]*')
+# Pretty-printed JSON goes on with an indented line, a quote or a closing bracket. Anything else is the
+# next message, and an object the log cut short must not swallow it.
+JSON_ENDS_RE = re.compile(r'\x1e(?![\s"}\]])')
+
+
+def value_end(text, start, slashes=0):
+    """Where the JSON value at `start` ends. `slashes` is how many backslashes come before each of its
+    quotes: 0 in plain JSON, 1 for JSON kept in a string, 3 for JSON in a string in a string.
+
+    An object or a list is one value: what is under a secret key is secret however deep, and the keys inside
+    are innocent words (`"pins":{"user":…}` printed every pin — measured). One that never closes — logcat
+    cuts a line at ~4000 bytes — goes to the end.
     """
-    out, i = [], 0
-    for m in re.finditer(r'\\?"(?P<key>[^"\\]+)\\?"\s*:\s*(?=[\[{])', text):
-        if m.end() < i or not looks_secret(m.group("key")):
+    first = JSON_TOKEN_RE.match(text, start)
+    if not first or first.group() in ("]", "}", LINE_BREAK) or (first.group() not in "[{" and len(first.group()) != slashes + 1):
+        return JSON_BARE_RE.match(text, start).end()
+    ends = JSON_ENDS_RE.search(text, start) if LINE_BREAK in text else None
+    ends = ends.start() if ends else len(text)
+    quote, depth = None, 0
+    for m in JSON_TOKEN_RE.finditer(text, start, ends):
+        token = m.group()
+        if token == LINE_BREAK:                              # no string goes over a line: it was cut
+            if not depth:
+                return m.start()
+            quote = None
+        elif token in "[]{}":
+            if not quote:
+                depth += 1 if token in "[{" else -1
+                if depth <= 0:
+                    return m.end()
+        elif len(token) <= slashes and token[-1] == '"':     # the string this JSON is kept in ends here
+            return m.start()
+        elif (len(token) - 1) % (2 * slashes + 2) == slashes and quote in (None, token[-1]):
+            quote = None if quote else token[-1]
+            if not quote and not depth:
+                return m.end()
+    return ends
+
+
+def replace_in_json(text, stand_in):
+    """`text` with every value under a secret-looking JSON key replaced by `stand_in(value)`, and nothing
+    else touched — at any depth of escaping, because a session is often JSON kept inside a string
+    (`{"user": "{\\"sessionId\\":…}"}`: the outer key is innocent — measured)."""
+    out, done, pos, named = [], 0, 0, None
+    while True:
+        m = JSON_KEY_RE.search(text, pos)
+        if not m:
+            return "".join(out) + text[done:]
+        key, start, slashes = m.group("key"), m.end(), len(m.group("q")) - 1
+        pos, secret = start, looks_secret(key)
+        if key in ("name", "key"):
+            # {"name":"Authorization","value":"Bearer …"}: HTTP inspectors and HAR files keep headers so, in
+            # either order, and the word that says it is a secret is the other field's value.
+            end = value_end(text, start, slashes)
+            named = end if looks_secret(text[start:end]) else None
+        elif key == "value" and not secret:
+            secret = named is not None and not re.search(r"[{}\[\]]", text[named:m.start()])
+            after = not secret and JSON_NAME_AFTER_RE.match(text, value_end(text, start, slashes))
+            secret = secret or bool(after) and looks_secret(after.group("name"))
+        if not secret:
             continue
-        open_ch = text[m.end()]
-        close_ch = "}" if open_ch == "{" else "]"
-        depth, j, in_str, esc = 0, m.end(), False, False
-        while j < len(text):
-            c = text[j]
-            if in_str:
-                if esc:
-                    esc = False
-                elif c == "\\":
-                    esc = True
-                elif c == '"':
-                    in_str = False
-            elif c == '"':
-                in_str = True
-            elif c == open_ch:
-                depth += 1
-            elif c == close_ch:
-                depth -= 1
-                if depth == 0:
-                    j += 1
-                    break
-            j += 1
+        end = value_end(text, start, slashes)
+        value = text[start:end]
+        if not holds_nothing(value):
+            out += [text[done:start], stand_in(value)]
+            done = pos = end
+
+
+def hide_json(text):
+    # A line that was hidden is still a line: the log prints one for each it read.
+    return replace_in_json(text, lambda value: HIDDEN + (LINE_BREAK + HIDDEN) * value.count(LINE_BREAK))
+
+
+def hide_xml(text):
+    """shared_prefs: `<string name="auth_token">value</string>`, `<string name="token" value="…" />`, and a
+    string set, whose values are children — `<set name="auth_tokens">` printed every one (measured)."""
+    def sub(m):
+        if not looks_secret(m.group("key")) or holds_nothing(m.group("val")):
+            return m.group(0)
+        return m.group(1) + HIDDEN + m.group("end")
+
+    text = re.sub(r'(<set name="(?P<key>[^"]+)"[^>]*(?<!/)>)(?P<val>.*?)(?P<end></set>)', sub, text, flags=re.S)
+    text = re.sub(r'(name="(?P<key>[^"]+)"[^>]*(?<!/)>)(?P<val>[^<]*)(?P<end><)', sub, text)
+    return re.sub(r'(name="(?P<key>[^"]+)"[^>]*?value=")(?P<val>[^"]*)(?P<end>")', sub, text)
+
+
+INLINE_KEY_RE = re.compile(r"""\b(?P<key>[A-Za-z_][\w.\-]*)["']?\s*(?P<sep>[=:])\s*""")
+# A quoted value, then a hex id with spaces (nfcId=04 a1 b2 c3), then one word. `&` ends a word too: a form
+# body is `grant_type=refresh&refresh_token=abc` on one line. The quote that closes a label (`"Password:","x"`)
+# opens no value.
+INLINE_VALUE_RE = re.compile(r"""(?!["']\s*[,}\]]\s*(?:["'{}\],]|\w+["']?\s*[:=]|$))"""
+                             r"""(?:"(?:[^"\\\n]|\\.)*(?:"|$|(?=\n))|'(?:[^'\\\n]|\\.)*(?:'|$|(?=\n)))"""
+                             r"""|[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2})+|[^\s,;&}\]"'<]+""")
+# A password carries punctuation — `password=ab,cd9!` printed `,cd9!` — so it ends only where the line shows
+# another field, a closing quote or bracket, or a space.
+PASSWORD_VALUE_RE = re.compile(r"""[^\s&"'<{\[](?:[^\s&]*?)(?=[)\]}"',;.]*(?:\s|$)|&|[,;][\w.\-]+["']?\s*[=:]"""
+                               r"""|\\*["']\s*[,:}\]]|</)""")
+
+
+def hide_inline(text):
+    """`key=value` and `key: value` anywhere in a line. An innocent key does not use up what follows it:
+    `url=https://x/?token=…` and `Login failed: password=…` hold the secret in its value, and both printed."""
+    out, done, pos, url_end = [], 0, 0, 0
+    while True:
+        m = INLINE_KEY_RE.search(text, pos)
+        if not m:
+            return "".join(out) + text[done:]
+        pos = start = m.end()
+        if text.startswith("//", start):
+            url_end = start + len(text[start:].split(None, 1)[0])
+        # Inside a URL a colon is a port or part of the path: `https://auth.example.com:8443/v1`.
+        if not looks_secret(m.group("key")) or (m.group("sep") == ":" and m.start() < url_end):
+            continue
+        if text[start:start + 1] in ("{", "["):
+            end = value_end(text + "\n", start)
+            if end > len(text):                              # never closed: this line, not the rest of the file
+                end = start + len(text[start:].split("\n", 1)[0])
         else:
-            continue  # never closed: leave it alone
-        out.append(text[i:m.end()])
-        out.append(HIDDEN)
-        i = j
-    out.append(text[i:])
-    return "".join(out)
+            value = (PASSWORD_VALUE_RE.match(text, start) if re.search("pass|pwd", m.group("key").lower()) else None) \
+                or INLINE_VALUE_RE.match(text, start)
+            end = value.end() if value else start
+        if end > start and not holds_nothing(text[start:end]):
+            out += [text[done:start], HIDDEN]
+            done = pos = end
 
 
 def hide_secrets_in_text(text, inline=False):
@@ -1391,47 +1539,22 @@ def hide_secrets_in_text(text, inline=False):
     XML, JSON, key=value — and any JWT anywhere. Anything else that holds a credential must be read
     by a project-side reader that does the same (R11): the STORE oracle never prints a credential.
     """
-    def keyed(pattern, value_group):
-        def sub(m):
-            value = m.group(value_group).strip('"').strip()
-            if not looks_secret(m.group("key")) or value in ("", "true", "false"):  # a flag is not a secret
-                return m.group(0)
-            s, e = m.span(value_group)
-            return m.string[m.start():s] + HIDDEN + m.string[e:m.end()]
-        return pattern, sub
-
-    rules = [
-        # <string name="auth_token">value</string>
-        keyed(re.compile(r'name="(?P<key>[^"]+)"[^>]*(?<!/)>(?P<val>[^<]*)<'), "val"),
-        # <string name="token" value="…" />
-        keyed(re.compile(r'name="(?P<key>[^"]+)"[^>]*?value="(?P<val>[^"]*)"'), "val"),
-        # "password": "…"   /   "token": 123
-        keyed(re.compile(r'"(?P<key>[^"]+)"\s*:\s*(?P<val>"(?:[^"\\]|\\.)*"|[^,}\]\s]+)'), "val"),
-        # password=…   /   token: …
-        keyed(re.compile(r'^(?P<ind>\s*)(?P<key>[\w.\-]+)\s*[=:]\s*(?P<val>.+)$', re.M), "val"),
-        # …inside a log line: nfcId=04 a1 b2 c3, token: abc — a hex id with spaces is one value.
-        # `&` ends a value too: a form body is `grant_type=refresh&refresh_token=abc` on one line.
-        keyed(re.compile(r'(?P<key>\b[A-Za-z][\w.\-]*)\s*[=:]\s*(?P<val>(?:[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2})+)|[^\s,;&}\]"\'<]+)'), "val"),
-    ]
     # An HTTP auth header: the credential follows a scheme word, so the key/value rules hide the
     # scheme and print the credential (measured on `Authorization: Token <40 hex>`, which no shape
     # rule catches). Everything after the colon goes.
-    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|cookie|set-cookie)(\s*[:=]\s*)\S[^\r\n]*',
+    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|cookie|set-cookie)(\s*[:=]\s*)(?!(?:null|None)\b)\S[^\r\n]*',
                   lambda m: m.group(1) + m.group(2) + HIDDEN, text)
-    # JSON stored INSIDE a string — {"user": "{\\"sessionId\\":\\"…\\"}"}, a common Multiplatform
-    # Settings / SharedPreferences shape: the outer key "user" looks harmless and the session id inside
-    # printed (measured). Same rules on the escaped form, and tokens hidden by their SHAPE too.
-    text = ESCAPED_JSON_RE.sub(lambda m: m.group(0) if not looks_secret(m.group("key")) or not m.group("val").strip('\\"')
-                               else m.group(0)[:m.start("val") - m.start()] + HIDDEN, text)
+    # https://ana:password@host
+    text = re.sub(r"""(://[^/\s:@?#]*:)[^/\s?#"'<\\]+(?=@)""", lambda m: m.group(1) + HIDDEN, text)
     text = TOKEN_SHAPE_RE.sub(HIDDEN, text)
-    text = hide_secret_containers(text)
-    if inline:
-        # A log message: "key = rest of the line" is not a value here — "token: <jwt>, user=John" hid the
-        # user too (measured on a fake log). Only the in-line rule and the structured ones apply.
-        rules = rules[:3] + rules[4:]
-    for pattern, sub in rules:
-        text = pattern.sub(sub, text)
-    return JWT_RE.sub(HIDDEN, text)
+    text = hide_xml(hide_json(text))
+    if not inline:
+        # A line of its own: password=…   /   token: … In a log message "key = rest of the line" is not a
+        # value — "token: <jwt>, user=John" hid the user too (measured on a fake log).
+        text = re.sub(r"^(\s*(?P<key>[\w.\-]+)\s*[=:]\s*)(?P<val>.+)$",
+                      lambda m: m.group(1) + HIDDEN if looks_secret(m.group("key")) and not holds_nothing(m.group("val"))
+                      else m.group(0), text, flags=re.M)
+    return JWT_RE.sub(HIDDEN, hide_inline(text))
 
 
 def store_path(alias, table, what):
@@ -1654,8 +1777,9 @@ def app_file(alias, pkg, out=None):
         )
     # SharedPreferences writes a stored JSON object with its quotes escaped as `&quot;`, so the
     # session inside an innocent key (`user`, `profile`) matched no rule and printed whole
-    # (measured). The entities are expanded before hiding, and the file is printed that way.
-    print(hide_secrets_in_text(html.unescape(text)))
+    # (measured). The entities are expanded before hiding, and the file is printed that way. The values
+    # that are XML of their own go first: expanded, `ab&lt;cd` ends at its `<` and the rest printed.
+    print(hide_secrets_in_text(html.unescape(hide_xml(text))))
 
 
 def mentions_app(line, pkg):
@@ -1968,6 +2092,10 @@ def main():
         )
     if CONFIG_PATH and not DEVICES and a.cmd not in ("avds", "serial", "release"):
         print(f"note: no `devices` allow-list in {CONFIG_PATH}: driving whatever adb picks", file=sys.stderr)
+    for name in sorted(MANAGED - set(DEVICES) - set(DEVICES.values())) if DEVICES else []:
+        if not name.startswith("emulator-"):
+            print(f"note: {name!r} in `managedDevices` is neither an alias nor a serial in `devices`, so it protects "
+                  f"nothing. Aliases: {', '.join(sorted(DEVICES))}", file=sys.stderr)
     if a.device:
         if a.device not in DEVICES:
             raise SystemExit(f"unknown device alias {a.device!r}; `devices` in qa.config.json has: {', '.join(sorted(DEVICES)) or 'nothing'}")
@@ -2013,6 +2141,9 @@ def main():
             )
     if a.cmd == "claim":
         return
+    if (a.cmd in INPUT_CMDS and not a.any_app) or a.cmd == "launch" or (a.cmd == "crashes" and not a.all):
+        # `dump` refused a prefix that is two apps; these decide whose screen or crash it is without a tree.
+        require_one_app()
     if a.cmd in INPUT_CMDS and not a.any_app:
         require_app_in_front(a.pkg)
     if a.cmd in ("launch", "installed", "stop", "kill", "open", "db", "files", "file", "crashes", "log") and not a.pkg:
