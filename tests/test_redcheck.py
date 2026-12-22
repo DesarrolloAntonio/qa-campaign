@@ -25,6 +25,10 @@ COMPOSE_FAIL = ('<testcase name="testSave" classname="{cls}" time="0.1">'
 SKIP = '<testcase name="testSave" classname="{cls}" time="0"><skipped/></testcase>'
 
 
+def named(case, name):
+    return case.replace('name="testSave"', f'name="{name}"')
+
+
 def junit(case=PASS, cls="com.a.FooTest", timestamp=None):
     stamp = f' timestamp="{timestamp}"' if timestamp else ""
     return ('<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -32,7 +36,7 @@ def junit(case=PASS, cls="com.a.FooTest", timestamp=None):
             + case.format(cls=cls) + '</testsuite>')
 
 
-class RedCheck(Case):
+class Runs(Case):
     def runner(self, reports=None, output="", code=0, sleep=0):
         """A test command that writes exactly the reports it is told to — and sometimes none at all."""
         path = os.path.join(self.dir, "run.sh")
@@ -51,6 +55,8 @@ class RedCheck(Case):
         os.chmod(path, 0o755)
         return path
 
+
+class RedCheck(Runs):
     def test_a_green_says_what_it_does_not_prove(self):
         r = self.run_redcheck("--expect", "green", "--test", "FooTest", "--",
                              self.runner({"build/test-results/test/TEST-a.xml": junit(PASS)}))
@@ -321,6 +327,138 @@ class RedCheck(Case):
             os.kill(child, 9)
         self.assertEqual(2, r.returncode)
         self.assertFalse(alive, "the command's own child was still running after the timeout")
+
+
+class OneTestOneAnswer(Runs):
+    """Which test cases answer to `--test`, and what happens when they do not agree."""
+    OUTER = "build/test-results/test/TEST-com.a.FooTest.xml"
+    NESTED = "build/test-results/test/TEST-com.a.FooTest$WhenOffline.xml"
+
+    def judged(self, expect, test, reports, **runner):
+        named_test = ["--test", test] if test else []
+        return self.run_redcheck("--expect", expect, *named_test, "--", self.runner(reports, **runner))
+
+    def test_a_red_nested_class_is_the_named_classes_red(self):
+        # JUnit 5 @Nested and JUnit 4 Enclosed write one report per class, `Outer$Inner`: the outer one
+        # passed, the inner one failed, and `--test FooTest` said GREEN.
+        reports = {self.OUTER: junit(PASS), self.NESTED: junit(FAIL, "com.a.FooTest$WhenOffline")}
+        r = self.judged("green", "FooTest", reports, code=1)
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "RED: 1 of 2 failed")
+        self.assertSaid(r, "counted com.a.FooTest$WhenOffline")
+
+    def test_a_nested_class_named_on_its_own_is_only_itself(self):
+        reports = {self.OUTER: junit(PASS), self.NESTED: junit(FAIL, "com.a.FooTest$WhenOffline")}
+        r = self.judged("red", "FooTest$WhenOffline", reports, code=1)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "RED: 1 of 1 failed")
+
+    def test_two_devices_in_one_folder_can_still_disagree(self):
+        # A connected run writes one file per device into the same folder: same class, two answers.
+        folder = "build/outputs/androidTest-results/connected/"
+        both = junit(PASS).replace("</testsuite>", PASS.format(cls="com.a.FooTest$WhenOffline") + "</testsuite>")
+        r = self.judged("red", "FooTest", {folder + "TEST-pixel.xml": both, folder + "TEST-tablet.xml": junit(FAIL)},
+                        code=1)
+        self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "disagree")
+
+    def test_a_method_is_found_under_the_name_its_runner_writes(self):
+        # Kotlin Multiplatform writes the target after the name, JUnit 5 the parentheses (both measured in
+        # real reports): a real red came back NOT RUN, with advice about the cache.
+        for written in ("testSave", "testSave[iosSimulatorArm64]", "testSave()", "testSave(int, String)[1]"):
+            with self.subTest(written):
+                r = self.judged("red", "FooTest.testSave", {self.OUTER: junit(named(FAIL, written))}, code=1)
+                self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+                self.assertSaid(r, "RED: 1 of 1 failed")
+
+    def test_words_in_brackets_that_belong_to_the_name_stay_in_it(self):
+        two = junit(named(PASS, "saves (offline)")).replace(
+            "</testsuite>", named(FAIL, "saves (online)()").format(cls="com.a.FooTest") + "</testsuite>")
+        r = self.judged("green", "FooTest.saves (offline)", {self.OUTER: two}, code=1)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "GREEN: 1 passed")
+
+    def test_a_method_that_is_not_there_gets_the_names_that_are(self):
+        r = self.judged("red", "FooTest.testSvae", {self.OUTER: junit(FAIL)}, code=1)
+        self.assertEqual(2, r.returncode)
+        self.assertSaid(r, "com.a.FooTest.testSave")
+        self.assertNotIn("cached", r.stdout, "the class ran: the cache is the wrong advice")
+        self.assertNotIn("something else is writing reports", r.stderr)
+
+    def test_a_test_that_failed_and_then_passed_is_flaky_not_red(self):
+        # Gradle's test-retry plugin writes one <testcase> per attempt into one file.
+        retried = junit(FAIL).replace("</testsuite>", PASS.format(cls="com.a.FooTest") + "</testsuite>")
+        merged = junit(PASS).replace('time="0.1"/>', 'time="0.1"><flakyFailure message="expected 1"/></testcase>')
+        for how, xml in (("two attempts", retried), ("merged", merged)):
+            for expect in ("red", "green"):
+                with self.subTest(how, expect=expect):
+                    r = self.judged(expect, "FooTest", {self.OUTER: xml})
+                    self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+                    self.assertSaid(r, "flaky")
+
+    def test_a_test_that_failed_every_attempt_is_red(self):
+        twice = junit(FAIL).replace("</testsuite>", FAIL.format(cls="com.a.FooTest") + "</testsuite>")
+        r = self.judged("red", "FooTest", {self.OUTER: twice}, code=1)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+    def test_one_red_parameter_beside_a_green_one_is_red_not_flaky(self):
+        two = junit(named(PASS, "testSave[0]")).replace(
+            "</testsuite>", named(FAIL, "testSave[1]").format(cls="com.a.FooTest") + "</testsuite>")
+        r = self.judged("red", "FooTest.testSave", {self.OUTER: two}, code=1)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "RED: 1 of 2 failed")
+
+
+class TheRestOfTheRun(Runs):
+    """A green for the named test, beside a run that went wrong."""
+    GREEN = "build/test-results/testDebugUnitTest/TEST-com.a.FooTest.xml"
+
+    def green(self, *test, reports=None, **runner):
+        return self.run_redcheck("--expect", "green", *test, "--",
+                                 self.runner(dict({self.GREEN: junit(PASS)}, **(reports or {})), **runner))
+
+    def test_a_target_that_did_not_compile_is_not_behind_a_green(self):
+        # One target ran and passed; the other never compiled, so its copy of the test never ran.
+        r = self.green("--test", "FooTest", code=1,
+                       output="> Task :s:compileReleaseKotlin FAILED\ne: Foo.kt:1 unresolved\nBUILD FAILED")
+        self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "exited 1")
+        self.assertSaid(r, "e: Foo.kt:1 unresolved")
+
+    def test_another_tests_failure_does_not_cancel_a_green_but_is_said(self):
+        r = self.green("--test", "FooTest", code=1, output="> Task :s:testDebugUnitTest FAILED",
+                       reports={"build/test-results/testDebugUnitTest/TEST-com.a.BarTest.xml":
+                                junit(FAIL, "com.a.BarTest")})
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertIn("exited 1", r.stdout)
+
+    def test_a_test_task_that_failed_with_no_red_report_is_not_behind_a_green(self):
+        r = self.green("--test", "FooTest", code=1, output="> Task :s:testReleaseUnitTest FAILED")
+        self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, ":s:testReleaseUnitTest FAILED")
+
+    def test_a_failed_command_with_no_test_named_is_never_green(self):
+        r = self.green(code=1)
+        self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "exited 1")
+
+    def test_a_report_that_cannot_be_read_is_not_skipped_in_silence(self):
+        # The Android tools' own XML writer puts an ESC in a failure as `&#27;`, which XML 1.0 forbids:
+        # the red was dropped and the passing copy in another report made it GREEN.
+        broken = junit(FAIL).replace("expected:", "&#27;[31mexpected:")
+        encoded = junit(FAIL).replace("UTF-8", "shift_jis")
+        for how, xml in (("control character", broken), ("cut off", junit(FAIL)[:200]), ("encoding", encoded)):
+            with self.subTest(how):
+                r = self.green("--test", "FooTest", reports={"b/build/test-results/test/TEST-b.xml": xml}, code=1)
+                self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+                self.assertSaid(r, "TEST-b.xml")
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_an_unreadable_report_of_another_class_only_warns(self):
+        r = self.green("--test", "FooTest", reports={"b/build/test-results/test/TEST-b.xml":
+                                                     junit(FAIL, "com.a.BarTest")[:200]})
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "TEST-b.xml")
 
 
 if __name__ == "__main__":
