@@ -24,6 +24,8 @@ with `--index N`, or `--any` to take the first on purpose. `--expect <sel>` on t
     ui.py hide-keyboard            # BACK only if the keyboard is showing
     ui.py rotate 1                 # and reads the rotation back from the window manager
     ui.py size tablet              # resizable emulator: phone | unfolded | tablet, read back too
+    ui.py rotate auto              # when done: the lock off, auto-rotate on again
+    ui.py fontscale 2.0            # and `reset`: what was there before; `night on|off|reset` too
     ui.py demo on                  # frozen status bar, so two screenshots are comparable
     ui.py db main "select id, title, syncStatus from items"   # secret-looking columns come out <hidden>
     ui.py files                    # every file the app keeps, with sizes: where its stores really are
@@ -167,7 +169,7 @@ DEVICE_TMP = "/data/local/tmp"
 # serials. Commands that change device-wide settings or clear shared buffers refuse on them unless
 # --allow-device-change: the harness used to assume every test device was disposable (measured).
 MANAGED = set(CONFIG.get("managedDevices") or [])
-DEVICE_CHANGING = ("rotate", "size", "demo", "clear-crashes")
+DEVICE_CHANGING = ("rotate", "size", "demo", "fontscale", "night", "clear-crashes")
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 
@@ -210,7 +212,8 @@ def require_device():
     try:
         res = subprocess.run([ADB, "get-state"], capture_output=True, timeout=20)
     except subprocess.TimeoutExpired:
-        raise SystemExit("adb get-state did not answer in 20s — is the adb server stuck? (`adb kill-server`, then `adb devices`)")
+        raise SystemExit("adb get-state did not answer in 20s — the adb server may be stuck. Do NOT run `adb kill-server`: "
+                         "it cuts every other campaign and device on this computer. Ask the human (SKILL.md R2, stop 3).")
     if res.returncode == 0 and b"device" in res.stdout:
         # A work or personal phone plugged into the same machine answers too, and with a single
         # device attached adb picks it without being asked. A listed `devices` is the allow-list.
@@ -1357,6 +1360,14 @@ def rotate(value):
     it: this depends on the emulator image, not on "resizable"). Now the window manager is polled, an "already
     there" is a success, and a reverted lock is re-issued once before giving up.
     """
+    if value == "auto":
+        # `natural` leaves the screen LOCKED at 0, so the device went back to its owner unable to turn.
+        shell("wm", "user-rotation", "free")
+        put_setting("system", "accelerometer_rotation", "1")
+        if get_setting("system", "accelerometer_rotation") != "1":
+            raise SystemExit("auto-rotate is still off: this device did not take it. Turn it on by hand before giving it back.")
+        print("auto-rotate is on again, and nothing holds the rotation")
+        return
     target = 0 if value == "natural" else int(value)
     before = current_rotation()
     if value == "natural":
@@ -1386,10 +1397,122 @@ def rotate(value):
     )
 
 
+def get_setting(space, key):
+    """The value, or "null" when it was never set."""
+    return shell("settings", "get", space, key).strip()
+
+
+def put_setting(space, key, value):
+    if value == "null":
+        shell("settings", "delete", space, key)
+    else:
+        shell("settings", "put", space, key, value)
+
+
+def get_night():
+    out = shell("cmd", "uimode", "night", check=False, with_stderr=True)
+    m = re.search(r"Night mode: (\w+)", out)
+    if not m:
+        raise SystemExit(f"could not read the dark theme from `cmd uimode night`: {out.strip()!r}")
+    return m.group(1)
+
+
+# What a campaign turns on the whole device: how to read it, how to set it.
+# `fontscale` and `night` have NOT been measured on a device yet, only on the stub. For the font, what is
+# read back is the setting: it proves that it was stored, not that the app drew it. Look at a `shot`.
+DIALS = {
+    "fontscale": (lambda: get_setting("system", "font_scale"), lambda v: put_setting("system", "font_scale", v)),
+    "night": (get_night, lambda v: shell("cmd", "uimode", "night", v, check=False)),
+    "demo": (lambda: get_setting("global", "sysui_demo_allowed"), lambda v: put_setting("global", "sysui_demo_allowed", v)),
+}
+
+
+def originals_path():
+    """Beside the device's claim, but not a claim: `release` reads every .json there as one, and a campaign
+    that stops must not take with it what the device was like."""
+    return os.path.join(LOCK_DIR, device_key(adb("get-serialno").strip()) + ".before")
+
+
+def originals(save=None):
+    path = originals_path()
+    if save is not None:
+        os.makedirs(LOCK_DIR, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump(save, fh)
+        return save
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def turn(name, value):
+    """Set one of DIALS and read it back, remembering what was there the FIRST time — each command is a
+    process of its own, and the second change must not take the first for the original. Returns what it was."""
+    read, write = DIALS[name]
+    now = read()
+    if now == value:
+        return now
+    kept = originals()
+    if kept.get(name, {}).get("set") != now:         # not what we left: somebody chose it since, so it is theirs
+        kept[name] = {"was": now}
+    kept[name]["set"] = value
+    originals(save=kept)                             # before the change, or a failure half way loses it
+    write(value)
+    after = read()
+    if after != value:
+        raise SystemExit(f"{name} did NOT change: asked for {value}, and the device still says {after}.")
+    return now
+
+
+def put_back(name):
+    """What `turn` found the first time, or None when it never changed anything here."""
+    kept = originals()
+    if name not in kept:
+        return None
+    was = kept[name]["was"]
+    read, write = DIALS[name]
+    write(was)
+    after = read()
+    if after != was:
+        raise SystemExit(f"{name} was NOT put back: it was {was}, and the device says {after}.")
+    del kept[name]
+    originals(save=kept)
+    return was
+
+
+def dial(name, value):
+    """`fontscale` and `night`: the contract of `rotate`, plus `reset`."""
+    if value == "reset":
+        was = put_back(name)
+        print(f"{name}: nothing to put back — the harness has not changed it on this device" if was is None
+              else f"{name} is back to {'unset, the default' if was == 'null' else was}")
+        return
+    was = turn(name, value)
+    if was == value:
+        print(f"{name} is already {value}")
+        return
+    time.sleep(1.0)                                  # the activity recreates, as after a rotation
+    print(f"{name}: {'unset' if was == 'null' else was} → {value} (read back). `{name} reset` when done.")
+
+
+def font_scale(value):
+    if value == "reset":
+        return value
+    try:
+        scale = float(value)
+    except ValueError:
+        scale = 0
+    if not 0.5 <= scale <= 2:
+        raise argparse.ArgumentTypeError(f"{value!r} is not `reset` or a scale from 0.5 to 2 (Android's own settings stop at 2)")
+    return str(scale)
+
+
 def demo(on):
     """Freezes the status bar (clock, battery, signal) so two screenshots are comparable."""
     if on:
-        shell("settings", "put", "global", "sysui_demo_allowed", "1")
+        turn("demo", "1")
         for extra in (["enter"], ["clock", "-e", "hhmm", "1200"],
                       ["battery", "-e", "level", "100", "-e", "plugged", "false"],
                       ["network", "-e", "wifi", "show", "-e", "level", "4"],
@@ -1397,6 +1520,7 @@ def demo(on):
             shell("am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", *extra, check=False)
     else:
         shell("am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", "exit", check=False)
+        put_back("demo")               # and the setting that allows it, which `demo on` had turned on
     print(f"demo mode {'ON' if on else 'OFF'}")
 
 
@@ -2158,7 +2282,7 @@ def main():
     p.add_argument("--any-app", action="store_true",
                    help="allow input when another app is in front (a share sheet, a browser)")
     p.add_argument("--allow-device-change", action="store_true",
-                   help="allow rotate/size/demo/clear-crashes/net changes on a device listed in managedDevices")
+                   help="allow rotate/size/demo/fontscale/night/clear-crashes/net changes on a device listed in managedDevices")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("dump"); s.add_argument("--all", action="store_true", help="include nodes with no text")
     in_help = "only inside the item this selector names (e.g. a card's title); refuses when ambiguous"
@@ -2204,7 +2328,12 @@ def main():
     s = sub.add_parser("open"); s.add_argument("url", help="deep link / VIEW intent, delivered to the app")
     s = sub.add_parser("shot"); s.add_argument("name"); s.add_argument("--dir", default="qa-shots")
     s.add_argument("--overwrite", action="store_true", help="replace a screenshot already saved under that name")
-    s = sub.add_parser("rotate"); s.add_argument("value", choices=["0", "1", "2", "3", "natural"])
+    s = sub.add_parser("rotate"); s.add_argument("value", choices=["0", "1", "2", "3", "natural", "auto"],
+                                               help="0-3 and natural LOCK the screen; auto gives it back: no lock, auto-rotate on")
+    s = sub.add_parser("fontscale", help="the device's font size, read back; `reset` restores what was there")
+    s.add_argument("value", type=font_scale, metavar="0.5-2|reset")
+    s = sub.add_parser("night", help="the device's dark theme, read back; `reset` restores what was there")
+    s.add_argument("value", choices=["on", "off", "reset"])
     s = sub.add_parser("size", help="resizable emulator: phone, unfolded or tablet — read back from the window manager")
     s.add_argument("kind", choices=sorted(SIZES))
     s = sub.add_parser("demo"); s.add_argument("state", choices=["on", "off"])
@@ -2401,6 +2530,10 @@ def main():
         screenshot(a.name, a.dir, a.overwrite)
     elif a.cmd == "rotate":
         rotate(a.value)
+    elif a.cmd == "fontscale":
+        dial("fontscale", a.value)
+    elif a.cmd == "night":
+        dial("night", {"on": "yes", "off": "no"}.get(a.value, a.value))
     elif a.cmd == "size":
         resize(a.kind)
     elif a.cmd == "demo":

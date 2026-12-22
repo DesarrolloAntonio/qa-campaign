@@ -415,7 +415,8 @@ class WhichSwitch(Screen):
     def test_a_row_that_is_the_switch_and_holds_another_is_one_switch(self):
         xml = screen(n("View", (0, 200, 1080, 300), text("Dark theme", (40, 200, 600, 300)), switch(200, 300, True),
                        checkable="true", checked="true", clickable="true", rid="x:id/row"))
-        for sel in ("text=Dark theme", "id=row"):
+        xml = xml.replace("<node", '<node resource-id="x:id/section"', 1).replace('resource-id="" ', "", 1)
+        for sel in ("text=Dark theme", "id=row", "id=section"):
             self.passes(self.ui(xml, "state", sel, "--expect", "on"))
 
 
@@ -501,6 +502,115 @@ class NothingWasRead(Screen):
         r = self.ui(self.EXPIRED, "watch", "3", STUB_PACKAGES="com.example.app,com.example.other")
         self.refuses(r, "matches 2 installed packages")
         self.assertNotIn("Session expired", r.stdout)
+
+
+class GivingTheDeviceBack(Screen):
+    """What a campaign turned on the device goes back to what it was, and "changed" is what was read after."""
+
+    def settings(self, key, **over):
+        """What the stub device holds now, asked the way anybody would."""
+        space, name = key.split()
+        r = subprocess.run([self.adb, "shell", "settings", "get", space, name], capture_output=True, text=True,
+                           env=self.env(**over))
+        return r.stdout.strip()
+
+    def night(self, **over):
+        r = subprocess.run([self.adb, "shell", "cmd", "uimode", "night"], capture_output=True, text=True, env=self.env(**over))
+        return r.stdout.strip()
+
+    def test_rotate_auto_lets_the_screen_turn_again(self):
+        # `natural` pins the screen at 0: the next person to pick the device up had auto-rotate off.
+        self.passes(self.run_ui("rotate", "natural"))
+        self.assertEqual("0", self.settings("system accelerometer_rotation"))
+        r = self.run_ui("rotate", "auto")
+        self.passes(r)
+        self.assertEqual("1", self.settings("system accelerometer_rotation"))
+        self.assertIn("shell wm user-rotation free", self.adb_calls())
+
+    def test_an_auto_rotate_that_stayed_off_is_not_given_back(self):
+        r = self.run_ui("rotate", "auto", STUB_SETTINGS='{"system accelerometer_rotation": "0"}', STUB_SETTINGS_STUCK=1)
+        self.refuses(r, "auto-rotate is still off")
+
+    def test_demo_off_puts_the_permission_for_it_back(self):
+        for before in ("null", "0", "1"):
+            self.fresh()
+            was = {"STUB_SETTINGS": '{"global sysui_demo_allowed": "%s"}' % before}
+            self.passes(self.run_ui("demo", "on", **was))
+            self.assertEqual("1", self.settings("global sysui_demo_allowed", **was))
+            self.passes(self.run_ui("demo", "off", **was))
+            self.assertEqual(before, self.settings("global sysui_demo_allowed", **was))
+
+    def test_fontscale_is_read_back_and_reset_restores_what_was_there(self):
+        was = {"STUB_SETTINGS": '{"system font_scale": "1.15"}'}
+        r = self.run_ui("fontscale", "1.5", **was)
+        self.passes(r)
+        self.assertSaid(r, "1.15 → 1.5")
+        self.passes(self.run_ui("fontscale", "2", **was))             # and 1.5 is not what was there
+        self.assertEqual("2.0", self.settings("system font_scale", **was))
+        self.passes(self.run_ui("fontscale", "reset", **was))
+        self.assertEqual("1.15", self.settings("system font_scale", **was))
+
+    def test_a_font_scale_that_was_never_set_goes_back_to_unset(self):
+        self.passes(self.run_ui("fontscale", "2.0"))
+        self.passes(self.run_ui("fontscale", "reset"))
+        self.assertEqual("null", self.settings("system font_scale"))
+
+    def test_what_somebody_set_by_hand_in_between_is_the_new_original(self):
+        self.passes(self.run_ui("fontscale", "2.0"))
+        subprocess.run([self.adb, "shell", "settings", "put", "system", "font_scale", "1.3"], env=self.env())
+        self.passes(self.run_ui("fontscale", "1.5"))
+        self.passes(self.run_ui("fontscale", "reset"))
+        self.assertEqual("1.3", self.settings("system font_scale"))
+
+    def test_night_is_read_back_and_reset_restores_what_was_there(self):
+        for before in ("auto", "yes", "no"):
+            self.fresh()
+            for state, is_now in (("on", "yes"), ("off", "no"), ("on", "yes")):
+                self.passes(self.run_ui("night", state, STUB_NIGHT=before))
+                self.assertEqual("Night mode: " + is_now, self.night(STUB_NIGHT=before))
+            self.passes(self.run_ui("night", "reset", STUB_NIGHT=before))
+            self.assertEqual("Night mode: " + before, self.night(STUB_NIGHT=before))
+
+    def test_a_device_that_did_not_change_is_refused(self):
+        for args in (("fontscale", "2.0"), ("night", "on"), ("demo", "on")):
+            r = self.run_ui(*args, STUB_SETTINGS_STUCK=1)
+            self.refuses(r, "did NOT change")
+
+    def test_a_reset_with_nothing_to_restore_changes_nothing_and_says_so(self):
+        for name in ("fontscale", "night"):
+            r = self.run_ui(name, "reset")
+            self.passes(r)
+            self.assertSaid(r, "nothing to put back")
+        self.assertEqual([], [c for c in self.adb_calls() if "settings put" in c or "uimode night " in c])
+
+    def test_a_managed_device_keeps_its_font_and_its_theme(self):
+        self.write_config(managedDevices=["phone"])
+        for args in (("fontscale", "2.0"), ("night", "on"), ("rotate", "auto")):
+            self.refuses(self.run_ui(*args), "managedDevices")
+        self.assertEqual([], [c for c in self.adb_calls() if "settings" in c or "uimode" in c or "rotation" in c])
+
+    def test_releasing_the_device_does_not_lose_what_was_there(self):
+        self.passes(self.run_ui("fontscale", "2.0"))
+        self.passes(self.run_ui("release"))
+        self.passes(self.run_ui("fontscale", "reset"))
+        self.assertEqual("null", self.settings("system font_scale"))
+
+    def test_a_font_nobody_could_use_is_a_typo(self):
+        for value in ("20", "nan", "big"):
+            self.assertNotEqual(0, self.run_ui("fontscale", value).returncode, value)
+        self.assertEqual([], [c for c in self.adb_calls() if "settings put" in c])
+
+
+class AStuckAdb(Screen):
+    def test_nobody_is_told_to_kill_the_adb_server(self):
+        # It cuts the device of every other campaign on the computer, and GOTCHAS forbids it: the message that
+        # is read at that moment said to do it.
+        code = ("import subprocess, sys; sys.path.insert(0, %r); import ui\n"
+                "def stuck(cmd, **kw): raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))\n"
+                "ui.subprocess.run = stuck\nui.require_device()" % os.path.dirname(UI))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env())
+        self.refuses(r, "did not answer in 20s")
+        self.assertSaid(r, "Do NOT run `adb kill-server`")
 
 
 if __name__ == "__main__":
