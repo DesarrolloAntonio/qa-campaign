@@ -3,11 +3,13 @@
 Every hiding test also names an ordinary value that must still print: an oracle that hides the evidence
 is as useless as one that prints the credential.
 """
+import fcntl
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import time
 import unittest
 
 from harness import Case, PKG, UI
@@ -457,6 +459,132 @@ class Processes(StoreCase):
         r = self.run_ui("crashes", STUB_CRASHES=crash.replace(".other", ".app"))
         self.assertEqual(1, r.returncode, "with one app installed the prefix still answers: " + r.stderr)
         self.assertIn("FATAL", r.stdout)
+
+
+class Claims(StoreCase):
+    """One campaign drives a device, and the claim says which device and which campaign."""
+
+    def setUp(self):
+        super().setUp()
+        self.locks = os.path.join(self.dir, "locks")
+        self.bin = os.path.join(self.dir, "bin")
+        os.makedirs(self.bin)
+        self.processes()
+
+    def env(self, **over):
+        env = super().env(**over)
+        env["PATH"] = self.bin + os.pathsep + env["PATH"]
+        return env
+
+    def run_ui(self, *args, **over):
+        # The real clock: `subprocess` waits for a child with `time.sleep`, so on a busy computer fastclock
+        # jumped over 20 minutes and a live claim was stale (14 of 600 runs, load 70).
+        return self._run(["python3", UI, *args], over)
+
+    def command(self, name, script):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as fh:
+            fh.write("#!/bin/sh\n" + script)
+        os.chmod(path, 0o755)
+
+    def processes(self, *lines):
+        """The computer's process list, so a real emulator open beside the tests is not in it."""
+        self.command("ps", "".join(f"echo '{line}'\n" for line in lines))
+
+    def lock(self, name, project, minutes=0):
+        os.makedirs(self.locks, exist_ok=True)
+        with open(os.path.join(self.locks, name + ".json"), "w") as fh:
+            json.dump({"project": project, "at": time.time() - 60 * minutes}, fh)
+
+    def claimed(self):
+        return sorted(f[:-5] for f in os.listdir(self.locks) if f.endswith(".json"))
+
+    def emulator(self, avd, port=None):
+        return f"/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd {avd}" + (f" -port {port}" if port else "")
+
+    def campaign(self, name, **over):
+        folder = os.path.join(self.dir, name)
+        os.makedirs(folder)
+        path = os.path.join(folder, "qa.config.json")
+        with open(path, "w") as fh:
+            json.dump({"android": {"package": PKG}, "devices": {"phone": "emulator-5554"}, **over}, fh)
+        return path
+
+    def test_two_campaigns_that_start_together_do_not_both_get_the_device(self):
+        # Both read "free" before either wrote. A slow `git` (which campaign is this?) sat in that gap.
+        self.command("git", "sleep 0.5\nexit 1\n")
+        start = [subprocess.Popen([sys.executable, UI, "claim"], env=self.env(QA_CONFIG=self.campaign(name)),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for name in "AB"]
+        said = [p.communicate()[1].decode() for p in start]
+        self.assertEqual([0, 1], sorted(p.returncode for p in start), said)
+        self.assertIn("in use by another campaign", "".join(said))
+
+    def test_a_claim_waits_for_the_one_being_written(self):
+        os.makedirs(self.locks)
+        with open(os.path.join(self.locks, ".guard"), "w") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            waiting = subprocess.Popen([sys.executable, UI, "claim"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=self.env(QA_CONFIG=self.campaign("B", campaign="B")))
+            with self.assertRaises(subprocess.TimeoutExpired, msg="it claimed while another claim was being written"):
+                waiting.communicate(timeout=1.5)
+            self.lock("serial-emulator-5554", "A")
+        self.assertIn("in use by another campaign: A", waiting.communicate()[1].decode())
+
+    def test_force_on_one_device_leaves_the_others_claimed(self):
+        self.lock("serial-emulator-5554", "dead", minutes=10)
+        self.lock("serial-PHYS9", "LIVE")
+        r = self.run_ui("claim")
+        self.assertSaid(r, "`ui.py --device phone release --force`")
+        r = self.run_ui("--device", "phone", "release", "--force")
+        self.assertSaid(r, "released: serial-emulator-5554 (was dead)")
+        self.assertEqual(["serial-PHYS9"], self.claimed())
+        self.lock("serial-emulator-5554", "dead")
+        self.run_ui("--serial", "PHYS9", "release", "--force")
+        self.assertEqual(["serial-emulator-5554"], self.claimed())
+        self.lock("serial-PHYS9", "LIVE")
+        self.run_ui("release", "--force")
+        self.assertEqual([], self.claimed(), "with no device named, --force still frees them all")
+
+    def test_an_emulator_already_shut_down_is_released_by_its_alias(self):
+        self.write_config(devices={"phone": "avd:Pixel_8", "tablet": "avd:Tab"})
+        self.lock("avd-Pixel_8", "dead")
+        self.lock("avd-Tab", "LIVE")
+        r = self.run_ui("--device", "phone", "release", "--force")
+        self.assertEqual(0, r.returncode, r.stderr)
+        self.assertEqual(["avd-Tab"], self.claimed())
+        self.assertSaid(self.run_ui("--device", "tablte", "release"), "unknown device alias")
+
+    def test_avds_says_who_has_an_emulator_it_cannot_name(self):
+        # Started without -port, its claim is under the serial, and `avds` looked under the name only.
+        home = os.path.join(self.dir, "avd")
+        os.makedirs(home)
+        for name in ("Pixel_8", "Tab"):
+            open(os.path.join(home, name + ".ini"), "w").close()
+        self.processes(self.emulator("Pixel_8"))
+        self.write_config(devices={"phone": "avd:Pixel_8"}, campaign="A")
+        self.assertEqual(0, self.run_ui("--device", "phone", "claim").returncode)
+        self.lock("serial-PHYS9", "B")
+        lines = self.run_ui("avds", ANDROID_AVD_HOME=home).stdout.splitlines()
+        self.assertIn("emulator-5554 in use by A", lines[0])
+        self.assertNotIn("PHYS9", lines[0])
+        self.assertTrue(lines[1].endswith("not running"), lines[1])
+
+    def test_an_emulator_nobody_can_name_does_not_block_the_phone(self):
+        self.processes(self.emulator("Pixel_8"), self.emulator("Other"), self.emulator("Tab", 5558))
+        attached = {"STUB_DEVICES": "PHYS123,emulator-5554,emulator-5556,emulator-5558"}
+        self.write_config(devices={"a": "avd:Pixel_8", "phone": "PHYS123", "tab": "avd:Tab"}, managedDevices=["a"])
+        r = self.run_ui("--device", "phone", "rotate", "0", STUB_SERIAL="PHYS123", **attached)
+        self.assertEqual(0, r.returncode, r.stderr)
+        r = self.run_ui("--device", "tab", "rotate", "0", STUB_SERIAL="emulator-5558", **attached)
+        self.assertEqual(0, r.returncode, r.stderr)
+        # It still says so when it matters: this one may not be on the list, or may be the managed emulator.
+        unnamed = "Pixel_8 is running, but nothing on its command line says which"
+        self.assertSaid(self.run_ui("--serial", "emulator-5554", "dump", STUB_SERIAL="emulator-5554", **attached), unnamed)
+        self.write_config(devices={"a": "avd:Pixel_8", "phone": "emulator-5554"}, managedDevices=["a"])
+        self.assertSaid(self.run_ui("--device", "phone", "rotate", "1", STUB_SERIAL="emulator-5554", **attached), unnamed)
+        self.write_config(devices={"a": "avd:Pixel_8", "phone": "PHYS123", "tab": "avd:Tab"})
+        r = self.run_ui("--serial", "PHYS777", "dump", STUB_SERIAL="PHYS777", **attached)
+        self.assertSaid(r, "refusing PHYS777")
 
 
 if __name__ == "__main__":

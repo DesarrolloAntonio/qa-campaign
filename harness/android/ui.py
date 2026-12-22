@@ -171,7 +171,6 @@ def require_one_app():
 # `_` are comments. Once this lists anything, no other device is touched (see require_device).
 DEVICES = {k: v for k, v in CONFIG.get("devices", {}).items() if not k.startswith("_")} \
     if isinstance(CONFIG.get("devices"), dict) else {}
-CLAIM = True  # `release` and `serial` look without stamping the device
 DEVICE_TMP = "/data/local/tmp"
 # Devices that are not the campaign's to alter — a managed work phone, someone's own phone. Aliases or
 # serials. Commands that change device-wide settings or clear shared buffers refuse on them unless
@@ -225,15 +224,14 @@ def require_device():
         # A work or personal phone plugged into the same machine answers too, and with a single
         # device attached adb picks it without being asked. A listed `devices` is the allow-list.
         serial = subprocess.run([ADB, "get-serialno"], capture_output=True, timeout=20).stdout.decode(errors="replace").strip()
-        if DEVICES and serial not in {resolve_device(v) for v in DEVICES.values()}:
+        if DEVICES and not aliases_of(serial, DEVICES):
             listed = ", ".join(f"{k}={v}" for k, v in sorted(DEVICES.items()))
             raise SystemExit(
                 f"refusing {serial or 'the connected device'}: it is not in `devices` in {CONFIG_PATH} ({listed}). "
                 "The campaign never touches a device it was not given — pass --device <alias>, or add it to the list "
                 "if it really is a test device."
             )
-        if CLAIM:
-            claim_device(serial)
+        claim_device(serial)
         return
     attached = subprocess.run([ADB, "devices"], capture_output=True, timeout=20).stdout.decode(errors="replace").strip()
     serial = os.environ.get("ANDROID_SERIAL") or "(none — set --device, --serial or ANDROID_SERIAL)"
@@ -1995,12 +1993,32 @@ def device_key(serial):
     return f"serial-{serial}"
 
 
+def aliases_of(serial, devices):
+    """Which of these `devices` the serial is. An `avd:` entry is only looked up when it can be the one: an
+    emulator nobody can tell apart stopped every command on a phone named by its serial (measured on the stub)."""
+    name = device_key(serial)
+    if name.startswith("avd-"):
+        return {k for k, v in devices.items() if v in (serial, "avd:" + name[4:])}
+    found = {k for k, v in devices.items() if v == serial}
+    if found or not serial.startswith("emulator-"):
+        return found
+    return {k for k, v in devices.items() if v.startswith("avd:") and resolve_device(v) == serial}
+
+
 def read_lock(key):
     try:
         with open(os.path.join(LOCK_DIR, key + ".json")) as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return None
+
+
+def in_use(key, whose=""):
+    """` · in use by …` when a campaign's claim on this lock is live, for `avds`."""
+    lock = read_lock(key)
+    if not lock or time.time() - lock.get("at", 0) >= LOCK_STALE_S:
+        return ""
+    return f" · {whose}in use by {os.path.basename(lock['project'])}, last command {int((time.time() - lock['at']) // 60)} min ago"
 
 
 def claim_device(serial):
@@ -2010,31 +2028,46 @@ def claim_device(serial):
     "running", never "in use": a campaign had to read the process list by hand to know whether the
     other one was driving the shared AVD (measured). `ui.py release` frees it when a campaign stops.
     """
-    key = device_key(serial)
-    lock = read_lock(key)
-    mine = project_name()
-    if lock and lock.get("project") != mine and time.time() - lock.get("at", 0) < LOCK_STALE_S:
-        ago = int((time.time() - lock["at"]) // 60)
-        raise SystemExit(
-            f"{key[4:] if key.startswith('avd-') else serial} is in use by another campaign: {lock['project']} "
-            f"(last command {ago} min ago). Two campaigns can't drive one device at once — wait for it to stop "
-            "(it runs `ui.py release`), or, if that campaign is really over, `ui.py release --force`."
-        )
+    key, mine = device_key(serial), project_name()
     os.makedirs(LOCK_DIR, exist_ok=True)
-    with open(os.path.join(LOCK_DIR, key + ".json"), "w") as fh:
-        json.dump({"project": mine, "at": time.time()}, fh)
+    path = os.path.join(LOCK_DIR, key + ".json")
+    with open(os.path.join(LOCK_DIR, ".guard"), "w") as guard:
+        # Reading and stamping are one step: two campaigns started together both read "free" and both drove
+        # the device (7 of 20 starts, measured).
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        lock = read_lock(key)
+        if lock and lock.get("project") != mine and time.time() - lock.get("at", 0) < LOCK_STALE_S:
+            ago = int((time.time() - lock["at"]) // 60)
+            alias = next((k for k, v in DEVICES.items() if v in (serial, "avd:" + key[4:])), None)
+            raise SystemExit(
+                f"{key[4:] if key.startswith('avd-') else serial} is in use by another campaign: {lock['project']} "
+                f"(last command {ago} min ago). Two campaigns can't drive one device at once — wait for it to stop "
+                "(it runs `ui.py release`), or, if that campaign is really over, "
+                f"`ui.py {f'--device {alias}' if alias else f'--serial {serial}'} release --force`."
+            )
+        with open(path + ".new", "w") as fh:
+            json.dump({"project": mine, "at": time.time()}, fh)
+        os.replace(path + ".new", path)                      # never half-written for `avds` or `release`
 
 
-def release_locks(force=False):
-    """Free this project's claims without needing a device.
+def release_locks(force=False, device=None):
+    """Free this project's claims without needing a device — all of them, or those on `device` (a value of
+    `devices`): `--device phone release --force` freed every campaign's, on every device (audit).
 
     Keyed by the lock's `project`, not by a serial: the emulator is usually gone by the time a
     campaign stops, and `release` then refused with "no device reachable" (audit). `--force` frees
     the locks of other projects too — only when that campaign is really over.
     """
-    mine, freed = project_name(), []
+    mine, freed, only = project_name(), [], None
+    if device:
+        try:
+            serial = resolve_device(device)
+        except SystemExit:                                   # running, but which serial it has is unknown
+            serial = None
+        only = {f"avd-{device[4:]}"} if device.startswith("avd:") else {device_key(device)}
+        only |= {f"serial-{serial}"} if serial else set()
     for name in sorted(os.listdir(LOCK_DIR)) if os.path.isdir(LOCK_DIR) else []:
-        if not name.endswith(".json"):
+        if not name.endswith(".json") or (only is not None and name[:-5] not in only):
             continue
         path = os.path.join(LOCK_DIR, name)
         try:
@@ -2048,19 +2081,8 @@ def release_locks(force=False):
             continue
         os.remove(path)
         freed.append(f"{name[:-5]} (was {owner})")
-    print("released: " + ", ".join(freed) if freed else "nothing to release: this project holds no claim")
-
-
-def release_device(serial, force=False):
-    key = device_key(serial)
-    lock = read_lock(key)
-    if not lock:
-        print("not claimed by anyone")
-        return
-    if lock.get("project") != project_name() and not force:
-        raise SystemExit(f"claimed by {lock['project']}, not by this project — `release --force` only if that campaign is over")
-    os.remove(os.path.join(LOCK_DIR, key + ".json"))
-    print(f"released (was {lock['project']})")
+    print("released: " + ", ".join(freed) if freed else
+          f"nothing to release: this project holds no claim{' on ' + ' / '.join(sorted(only)) if only else ''}")
 
 
 def avds():
@@ -2086,9 +2108,12 @@ def avds():
         api = re.search(r"android-([\d.]+)", cfg.get("image.sysdir.1", ""))
         size = f"{cfg.get('hw.lcd.width', '?')}×{cfg.get('hw.lcd.height', '?')}"
         state = running.get(name, "not running")
-        lock = read_lock(f"avd-{name}") if name in running else None
-        if lock and time.time() - lock.get("at", 0) < LOCK_STALE_S:
-            state += f" · in use by {os.path.basename(lock['project'])}, last command {int((time.time() - lock['at']) // 60)} min ago"
+        if name in running:
+            state += in_use(f"avd-{name}")
+            if running[name].startswith("running"):
+                # Its claim is under a serial nobody can tie to a name: say who has the ones that may be it.
+                state += "".join(in_use(f[:-5], f[7:-5] + " ") for f in sorted(os.listdir(LOCK_DIR) if os.path.isdir(LOCK_DIR) else [])
+                                 if re.fullmatch(r"serial-emulator-\d+\.json", f) and f[7:-5] not in running.values())
         print(f"{name:<40} API {api.group(1) if api else '?':<6} {size:<11} {state}")
 
 
@@ -2138,8 +2163,8 @@ def main():
     sub.add_parser("avds", help="every AVD, its Android version and size, which are running and which are in use; touches no device")
     s = sub.add_parser("serial", help="the adb serial a `devices` alias means right now — for project-side scripts")
     s.add_argument("alias")
-    s = sub.add_parser("release", help="free the device for another campaign (run it when this one stops)")
-    s.add_argument("--force", action="store_true", help="free a device another campaign left claimed")
+    s = sub.add_parser("release", help="free this campaign's devices, or the one --device names (run it when the campaign stops)")
+    s.add_argument("--force", action="store_true", help="free what other campaigns left claimed too — with --device, that device only")
     s = sub.add_parser("claim", help="refuse if another campaign is driving the device, else stamp it (net.sh uses this)")
     s.add_argument("--changes-device", action="store_true", help="the caller is about to change device-wide settings")
     s = sub.add_parser("installed", help="version and install time; with --apk, exit 1 unless the installed app IS that file")
@@ -2196,6 +2221,12 @@ def main():
     if a.device:
         if a.device not in DEVICES:
             raise SystemExit(f"unknown device alias {a.device!r}; `devices` in qa.config.json has: {', '.join(sorted(DEVICES)) or 'nothing'}")
+    if a.cmd == "release":
+        # No device needed: a campaign that has already shut its emulator down still has to free the
+        # claim, and `release` used to refuse with "no device reachable" (audit).
+        release_locks(a.force, a.serial or DEVICES.get(a.device))
+        return
+    if a.device:
         serial = resolve_device(DEVICES[a.device])
         if serial is None:
             raise SystemExit(
@@ -2218,19 +2249,11 @@ def main():
             raise SystemExit(f"device {a.alias!r} is {DEVICES[a.alias]}, which is not running")
         print(serial)
         return
-    global CLAIM
-    CLAIM = a.cmd != "release"
-    if a.cmd == "release":
-        # No device needed: a campaign that has already shut its emulator down still has to free the
-        # claim, and `release` used to refuse with "no device reachable" (audit).
-        release_locks(a.force)
-        return
     require_device()
     changes = a.cmd in DEVICE_CHANGING or (a.cmd == "claim" and a.changes_device)
     if changes and MANAGED and not (a.allow_device_change or os.environ.get("QA_ALLOW_DEVICE_CHANGE")):
         serial = os.environ.get("ANDROID_SERIAL") or subprocess.run([ADB, "get-serialno"], capture_output=True, text=True).stdout.strip()
-        names = {serial} | {k for k, v in DEVICES.items() if resolve_device(v) == serial}
-        if names & MANAGED:
+        if serial in MANAGED or aliases_of(serial, {k: v for k, v in DEVICES.items() if k in MANAGED}):
             raise SystemExit(
                 f"refusing: {serial} is in managedDevices — not the campaign's to alter, and this "
                 f"{'changes device-wide settings' if a.cmd != 'clear-crashes' else 'clears the device log buffers'}. "
