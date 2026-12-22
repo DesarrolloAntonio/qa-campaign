@@ -2,6 +2,9 @@
 
 > Template. Replace everything in `<angle brackets>`, delete what doesn't apply, keep the shape.
 > The rules this plan is built on are in the skill's `SKILL.md`; don't restate them here.
+>
+> **Coming back to this plan** — after a compaction, or in a new session? Re-read the skill's `SKILL.md` from disk
+> first: it is at `<the skill's folder>`. *(Keep this line in the finished plan.)*
 
 **Started:** `<date>` · **Build at start:** `<commit>` · **Skill at start:** `<qa-campaign commit>` · **Status:** `<in progress | closed <date> at <commit>>`
 
@@ -32,15 +35,15 @@ down as **unproven** and keeps it open, or goes to the queue as itself (R1).
 
 | # | Process | Area | Where | Gate |
 |---|---|---|---|---|
-| 00 | Setup | harness, fixtures, session injection, absence sweeps for the whole product (§6) | — | the harness drives the app and reads its store, and the app on the device reaches the server (`net.sh reach`) |
+| 00 | Setup | harness, fixtures, session injection, absence sweeps for the whole product (§6) | — | the harness drives the app and reads its store, the app on the device reaches the server (`net.sh reach`), and the suite's baseline is written down |
 | 01 | Shell | launch, **login / logout** (the screen and the injected-session path — the one real login is a queue item, R11), navigation, settings, theme, **non-UI entry points** (deep links, notifications, widgets) | `<primary target>` | every entry point reachable, back stack sane, logout leaves nothing behind |
-| 02… | `<one row per module>` | full control sweep, online then offline (short or full depth), + this module's absence-sweep rows (§6) | `<primary target>` | inventory covered; P0/P1 fixed, P2 fixed or deferred |
+| 02… | `<one row per module>` | full control sweep, online then offline (short or full depth), + this module's absence-sweep rows (§6) | `<primary target>` | inventory covered; `<fix modes: P0/P1 fixed, P2 fixed or deferred | report only: every finding documented to SKILL.md §2.3>` |
 | … | `<second form factor / window size>` | layout, navigation, `<orientations or window sizes>`; **state that lives in a pane** — delete, sign out or share away what a detail pane is showing | `<secondary target>` | no dead ends specific to this layout; nothing left in a pane after it's gone |
 | … | Offline / degraded — *only at full depth; delete otherwise* | every write queued and drained; nothing lost, nothing lied about | `<primary target>` | STORE and API agree after the network returns |
 | … | Multi-context | same account in two places (the second client is the API adapter — the web needs a typed login); **B** and **C** for anything shared, one account per role (R7) — *delete only if nothing is shared and there are no roles* | `<both>` | conflicts, prunes and permissions verified on each side |
 | … | Minimum OS | the shell, plus every inventory row that depends on a permission or an API level, on an emulator at the app's **minSdk** | `<min-version device>` | nothing crashes and nothing is unreachable at the oldest version the app claims to support |
 | … | Release build | **earlier processes re-driven where a later fix touched their module**, signed/minified artefact, **version number above the highest one shipped from any branch**, size and packaging checks, smoke test, **upgrade in place** over the previous release with data (R14) — previous release built from its tag with the same key; **the real login again** (queue it now: not debuggable, no injection, no STORE) | `<primary target>` | the release artefact runs and upgrades |
-| … | Publication gate | store/host requirements, policy, branding | — | `<store or host>` accepts it |
+| … | Publication gate | store/host requirements, policy, branding | — | every row of the skill's `references/play-store.md` answered (Google Play), or `<store or host>`'s own list; the upload is the human's |
 
 ## 2. Devices
 

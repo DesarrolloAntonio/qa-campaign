@@ -86,8 +86,8 @@ branch at the end.
   method is not — but web, iOS or desktop each need a harness written to a documented contract.
 - **A test server and test accounts** where data can be created and deleted. Never a production account.
 - **A branch of its own.** It changes your source: fixes, tests, and deliberate breaks that it undoes.
-- **A build whose tests run from the command line.** Optional: `rg` for the absence sweeps (there is a
-  `perl` fallback) and `gh` to send the friction log upstream.
+- **A build whose tests run from the command line.** Optional: `gh`, to send the friction log
+  upstream.
 
 ## Before you run it
 
@@ -110,13 +110,13 @@ It is a tool that acts. **You run it at your own risk** — see the licence: no 
 ## Try it
 
 ```bash
-npx skills add DesarrolloAntonio/qa-campaign
+npx skills add DesarrolloAntonio/qa-campaign -g      # -g: in your user folder, so your project's tree stays clean
 ```
 
 Or by hand — one or the other, not both:
 
 ```bash
-git clone https://github.com/DesarrolloAntonio/qa-campaign ~/.claude/skills/qa-campaign
+git clone --depth 1 https://github.com/DesarrolloAntonio/qa-campaign ~/.claude/skills/qa-campaign
 ```
 
 Then, in Claude Code, **in the project you want to test**, type `/qa-campaign`. That is the whole entry
@@ -183,7 +183,7 @@ Everything above is what you need to use it. What follows is how it works, for w
 
 ## How it drives your app
 
-Four scripts and a contract. Nothing project-specific lives in them — package, databases and devices
+A handful of scripts and a contract. Nothing project-specific lives in them — package, databases and devices
 all come from one `qa.config.json`.
 
 | | |
@@ -193,7 +193,8 @@ all come from one `qa.config.json`.
 | **Asks your server** | through a small adapter you write: the one project-specific piece, and the only thing this skill cannot hand you |
 | **Breaks things on purpose** | `fake_server.py` answers 500, 401, one route at a time, or too slowly; `net.sh off` cuts the network and **proves** it went down from the app's side, not just Android's |
 | **Proves red before green** | `redcheck.py` runs the test and judges it from the JUnit XML *that run wrote* — RED, GREEN or NOT RUN — and can apply the deliberate break itself, putting the file back byte for byte |
-| **Is under test itself** | `tests/run`: 122 contract tests against a fake device, nothing plugged in. A harness that lies is worse than no harness |
+| **Finds what no screen shows** | `sweeps.py` reads your source for buttons that do nothing, errors nobody is told about and placeholders that ship; `apkcheck.py` reads the release APK for what Google Play refuses |
+| **Is under test itself** | `tests/run`: contract tests against a fake device, nothing plugged in, on Linux and macOS at every push. A harness that lies is worse than no harness |
 
 ```bash
 ui.py tap "text=Save"                                      # or text~= desc= id= class= clickable= …
@@ -207,7 +208,8 @@ redcheck.py --expect red --test SaveTest -- ./gradlew :app:test --rerun
 ```
 
 The method is the other half, and the larger one: [`SKILL.md`](SKILL.md), fourteen rules, each of which
-earned its place by something going wrong on a real campaign.
+earned its place by something going wrong on a real campaign, and [`references/`](references/), the detail the agent
+opens when it gets there.
 
 ## Why it does not just believe the screen
 
@@ -228,8 +230,10 @@ of which earned its place on a real campaign. The four that do most of the work:
 
 And **the harness is under test too.** When the tool reports a defect its first suspect is itself — a
 false positive costs more than a miss, because it trains you to ignore the tool — and it must never
-print a silent all-clear. `tests/run` is its own suite: 122 contract tests against a fake device, with
-nothing plugged in.
+print a silent all-clear.
+
+**So is the text.** [`evals/`](evals/) holds situations from real campaigns and the things a good answer must do — a phone that isn't
+yours plugged in, a test that stays green when you break the code, a "Saved" the server refused. @@EVAL@@
 
 ## Credentials, and why it never types your password
 
@@ -293,7 +297,8 @@ the *hands*, and it does "enumerate", "act" and "screenshot" better than `ui.py`
 the method on top: what to test (R3, R4), how to know it worked when the screen is not enough (R5),
 what a fix must leave behind (R6, R7), and what must not happen along the way (R1, R2, R10, R11). The
 two combine — let the agent drive, keep the harness for the store, the network, process death and
-crashes. *(Not tried yet: no campaign has run with ARTEMIS as its hands.)*
+crashes. They can't read the screen at the same moment, so they take turns
+([why](harness/README.md#together-with-other-tools)). *(Not tried yet: no campaign has run with ARTEMIS as its hands.)*
 
 ## Status
 
@@ -303,9 +308,8 @@ audited adversarially — the second time 106 findings, all applied or refuted w
 merged pull requests). The Android harness is used daily; the process applies to anything you can
 drive and query.
 
-The skill is a git checkout, so it moves: note the commit you started with —
-`git -C <the folder the skill is installed in> rev-parse --short HEAD`, which is what `CAMPAIGN.md` records as
-*Skill at start* — and don't pull in the middle of a campaign.
+When you cloned it, the skill is a git checkout and it moves: `CAMPAIGN.md` records the commit you started with as
+*Skill at start*. Don't pull in the middle of a campaign.
 
 **Issues and PRs welcome**, and most useful of all would be `harness/web/` or `harness/ios/`:
 <https://github.com/DesarrolloAntonio/qa-campaign/issues> — two templates, *Friction log from a

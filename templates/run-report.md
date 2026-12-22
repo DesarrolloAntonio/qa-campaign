@@ -1,6 +1,6 @@
 # `<NN>` — `<area>` · `<device>`
 
-> Model for the ONE file each process writes, `NN-<area>.md` (SKILL.md §2.1 step 5). Don't copy it
+> Model for the ONE file each process writes, `NN-<area>.md` (SKILL.md §2.1 step 1). Don't copy it
 > blank into the campaign folder: write it when the process starts, and delete these two lines.
 
 > Build `<commit>` · device `<alias>` (`<what it is>`) · account `<A>` · `<date>`. Screenshots in `<dir>`.
@@ -45,7 +45,8 @@ Every screen this process calls verified, with its screenshot opened — not onl
 | Offline at depth `<none / short / full>` (R1): `<what was driven with the network cut, and the recovery>` | ✅ / — `<depth none>` |
 | `a11y` on every screen, fully in view | ✅ `<N>` screens, `<N>` warnings → findings `<ids>` |
 | `<absence sweeps re-run for this module (R4), if its code changed: candidates · discarded · driven · confirmed · unproven>` | ✅ / — |
-| Full repository test suite | ✅ `<N>` tests, 0 failures |
+| Every P0/P1 attacked before it was reported (SKILL.md §2.3) | ✅ `<ids>` / — |
+| Full repository test suite | ✅ `<N>` tests, 0 failures — or no redder than setup's baseline: `<ids>` |
 | Crashes / hangs (of the app, not the harness) | ✅ 0 / 0 |
 | `QA_` fixtures cleaned and verified through the API | ✅ |
 | The account's counts, before the process and after the clean-up (R10) | ✅ `<same>` / ❌ `<what changed>` |
