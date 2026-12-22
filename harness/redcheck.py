@@ -324,9 +324,9 @@ def named_class(classname, name, name_filter):
     for cls in enclosing(classname):
         if names_class(cls, f):
             return cls
-    short = classname.replace("$", ".").rsplit(".", 1)[-1]
     for method in (name, RUNNER_SUFFIX_RE.sub("", name)):
-        if f in (method, f"{short}.{method}", f"{classname.replace('$', '.')}.{method}"):
+        method = method.replace("$", ".")
+        if f == method or f.endswith("." + method) and names_class(classname, f[:-len(method) - 1]):
             return classname
     return None
 

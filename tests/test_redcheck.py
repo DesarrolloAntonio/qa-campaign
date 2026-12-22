@@ -382,6 +382,17 @@ class OneTestOneAnswer(Runs):
                 self.assertEqual(0, r.returncode, r.stdout + r.stderr)
                 self.assertSaid(r, "RED: 1 of 1 failed")
 
+    def test_a_method_of_a_nested_class_is_found_however_much_of_the_name_is_given(self):
+        # `Foo$WhenOffline.testSave` was refused with "it has no test …", next to a list that had it.
+        reports = {self.OUTER: junit(PASS), self.NESTED: junit(named(FAIL, "testSave()"), "com.a.FooTest$WhenOffline")}
+        for asked in ("WhenOffline.testSave", "FooTest$WhenOffline.testSave", "com.a.FooTest$WhenOffline.testSave"):
+            with self.subTest(asked):
+                r = self.judged("red", asked, reports, code=1)
+                self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+                self.assertSaid(r, "RED: 1 of 1 failed")
+        r = self.judged("green", "FooTest.testSave", reports, code=1)
+        self.assertEqual(0, r.returncode, "the outer class's own testSave passed\n" + r.stdout + r.stderr)
+
     def test_words_in_brackets_that_belong_to_the_name_stay_in_it(self):
         two = junit(named(PASS, "saves (offline)")).replace(
             "</testsuite>", named(FAIL, "saves (online)()").format(cls="com.a.FooTest") + "</testsuite>")
