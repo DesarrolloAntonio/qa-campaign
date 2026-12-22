@@ -194,10 +194,13 @@ class NestedSecrets(StoreCase):
         code = ("import sys, time; sys.path.insert(0, %r); import ui\n"
                 "def cost(text):\n"
                 "    start = time.process_time(); ui.hide_secrets_in_text(text); return time.process_time() - start\n"
-                "for make in (lambda n: '{\"name\":' * n, lambda n: '{\"u\":\"https://h.example.com/a.png\"},' * 3 * n):\n"
+                "for make in (lambda n: '{\"name\":' * 10 * n, lambda n: '{\"u\":\"https://h.example.com/a.png\"},' * 5 * n):\n"
                 "    cost(make(50)); print(min(cost(make(2000)) for _ in range(3)) / min(cost(make(500)) for _ in range(3)))\n"
                 % os.path.dirname(UI))
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env())
+        try:
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env(), timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("a second of work took more than a minute")
         self.assertEqual(0, r.returncode, r.stderr)
         for ratio in map(float, r.stdout.split()):
             self.assertLess(ratio, 8, r.stdout)
@@ -440,7 +443,7 @@ class Copies(StoreCase):
         self.assertEqual("count(*)\n101\n", r.stdout, r.stderr)
 
     def test_a_write_ahead_log_is_read_on_an_old_phone(self):
-        # `head -c` came to Android after 8: without it the header read empty, never matched, and every
+        # `head -c` is in toybox since October 2017, after Android 8: without it the header read empty, never matched, and every
         # database with a log was refused as "being written". The stub's `head` has no `-c` either.
         path = os.path.join(self.data, "databases", "app.db")
         con = sqlite3.connect(path)
@@ -631,6 +634,12 @@ class Claims(StoreCase):
         self.processes()
         self.assertSaid(self.run_ui("--device", "phone", "release"), "released: avd-Pixel_8")
         self.assertEqual(["avd-Tab"], self.claimed())
+        # A serial is handed out again at the next boot: Tab had this one, and is running under another now.
+        with open(os.path.join(self.locks, "avd-Tab.json"), "w") as fh:
+            json.dump({"project": "LIVE", "at": time.time(), "serial": "emulator-5554"}, fh)
+        self.processes(self.emulator("Tab", 5556))
+        self.run_ui("--device", "phone", "release", "--force")
+        self.assertEqual(["avd-Tab"], self.claimed())
 
     def test_an_emulator_managed_by_its_name_is_not_rotated(self):
         # `managedDevices` took an alias or a serial; `avd:Pixel_8`, as `devices` writes it, protected nothing.
@@ -663,6 +672,10 @@ class Claims(StoreCase):
         self.assertEqual(0, r.returncode, r.stderr)
         r = self.run_ui("--device", "tab", "rotate", "0", STUB_SERIAL="emulator-5558", **attached)
         self.assertEqual(0, r.returncode, r.stderr)
+        self.write_config(devices={"a": "avd:Pixel_8", "phone": "emulator-5556"})
+        r = self.run_ui("--device", "phone", "claim", STUB_SERIAL="emulator-5556", **attached)
+        self.assertEqual(0, r.returncode, "listed by its serial, so the other entry is not asked about: " + r.stderr)
+        self.write_config(devices={"a": "avd:Pixel_8", "phone": "PHYS123", "tab": "avd:Tab"}, managedDevices=["a"])
         # It still says so when it matters: this one may not be on the list, or may be the managed emulator.
         unnamed = "Pixel_8 is running, but nothing on its command line says which"
         self.assertSaid(self.run_ui("--serial", "emulator-5554", "dump", STUB_SERIAL="emulator-5554", **attached), unnamed)

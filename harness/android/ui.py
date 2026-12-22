@@ -1625,7 +1625,7 @@ def not_there(rel, pkg):
 
 def read_wal(rel, pkg, header=False):
     """The database's `-wal`, or its header only; nothing when there is none (an error is text: no magic number).
-    `dd`, not `head -c`: Android 8 has no `-c`. What it reports comes on the same channel, after the bytes."""
+    `dd`, not `head -c`: toybox has `-c` since October 2017, after Android 8. What it reports comes on the same channel, after the bytes."""
     wal = shlex.quote(rel + "-wal")
     data = adb("exec-out", "run-as", pkg, *(("dd", "bs=32", "count=1", "if=" + wal) if header else ("cat", wal)),
                binary=True, check=False)
@@ -2082,7 +2082,9 @@ def release_locks(force=False, device=None):
         only = {f"avd-{device[4:]}"} if device.startswith("avd:") else {device_key(device)}
         only |= {f"serial-{serial}"} if serial else set()
         # An emulator that is off is claimed under its name, and only the claim still says which serial it had.
+        # One that is running under its name has another serial now.
         off = device if f"serial-{device}" == device_key(device) else None
+        running = running_avds()
     for name in sorted(os.listdir(LOCK_DIR)) if os.path.isdir(LOCK_DIR) else []:
         if not name.endswith(".json"):
             continue
@@ -2092,7 +2094,8 @@ def release_locks(force=False, device=None):
                 lock = json.load(fh)
         except (OSError, ValueError):
             lock = {}
-        if only is not None and name[:-5] not in only and (off is None or lock.get("serial") != off):
+        if only is not None and name[:-5] not in only and (
+                off is None or lock.get("serial") != off or name[4:-5] in running):
             continue
         owner = lock.get("project", "?")
         if owner != mine and not force:

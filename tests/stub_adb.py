@@ -109,7 +109,7 @@ if args[0] in ("reverse", "forward", "wait-for-device", "install", "uninstall", 
 if args[0] == "exec-out" and env("STUB_DATA") and args[1:2] == ["run-as"]:
     # adb joins its arguments with spaces and the device's shell splits them again.
     words = shlex.split(" ".join(args[3:]))
-    if words[0] == "head" and "-c" in words:                 # Android 8 and older
+    if words[0] == "head" and "-c" in words:                 # toybox before October 2017
         out("head: Unknown option c", 1)
     if words[0] in ("cat", "dd"):
         given = dict(w.split("=", 1) for w in words[1:]) if words[0] == "dd" else {}
