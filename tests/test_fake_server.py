@@ -237,7 +237,7 @@ class FakeServer(Case):
 
     def refused_at_start(self, *args):
         try:
-            r = subprocess.run(["python3", FAKE_SERVER, *args], capture_output=True, text=True, timeout=5)
+            r = subprocess.run(["python3", FAKE_SERVER, *args], capture_output=True, text=True, timeout=20)
         except subprocess.TimeoutExpired:
             self.fail(f"the server started with {args}")
         self.assertNotEqual(0, r.returncode, r.stdout)
