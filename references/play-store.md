@@ -52,7 +52,8 @@ installs with the **app signing key**. By default Google creates that second key
   create data, publish the new build on the **internal testing** track with a higher versionCode, update
   from the Play Store. Or download the signed universal APK of both versions from Play Console and install
   one over the other. Either way, check first that the installed APK carries the app signing key's
-  certificate (`apksigner verify --print-certs`).
+  certificate (`apksigner verify --print-certs`). A new app can have three: Google signs it with another
+  key for Android 17 and higher, so read the fingerprint for the version of that phone.
 - **Internal app sharing does not serve for this**: it signs every build again with a key of its own
   ([internal app sharing](https://support.google.com/googleplay/android-developer/answer/9844679), checked on 2026-12-22).
 - A service that knows the app by its certificate (Maps, OAuth, Facebook Login) needs the fingerprint of

@@ -17,7 +17,7 @@ another APK of the same release. When it finds both, 1 wins and both are printed
 An .aab is not what a device installs. Build an APK from it and check that one:
 
     bundletool build-apks --mode=universal --bundle=app.aab --output=app.apks
-    unzip app.apks universal.apk -d <folder>
+    unzip app.apks -d <folder>          # and check the .apk inside
 
 What it does not cover is printed with every answer.
 """
