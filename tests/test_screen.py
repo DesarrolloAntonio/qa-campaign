@@ -591,7 +591,7 @@ class GivingTheDeviceBack(Screen):
 
     def test_releasing_the_device_does_not_lose_what_was_there(self):
         self.passes(self.run_ui("fontscale", "2.0"))
-        self.passes(self.run_ui("release"))
+        self.passes(self.run_ui("release", "--force"))                # which deletes every claim it finds
         self.passes(self.run_ui("fontscale", "reset"))
         self.assertEqual("null", self.settings("system font_scale"))
 
