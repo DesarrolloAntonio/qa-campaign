@@ -1,6 +1,7 @@
 """net.sh's contract: a network state is only reported when it was proved, and from the app's side."""
 import http.server
 import os
+import socketserver
 import ssl
 import threading
 import unittest
@@ -75,7 +76,7 @@ class Quiet(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class QuietServer(http.server.HTTPServer):
+class QuietServer(socketserver.TCPServer):         # HTTPServer looks the host up in DNS first (fake_server.py)
     def handle_error(self, *args):                 # a client that refuses the certificate is the test
         pass
 
@@ -172,8 +173,14 @@ class ReachOverHttps(Case):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         if over.pop("trusted", False):
-            over["SSL_CERT_FILE"] = paths["ca"]
-        return self.run_net("reach", f"https://127.0.0.1:{server.server_port}/", no_proxy="*", **over)
+            # Not SSL_CERT_FILE: macOS's own python3 is built on LibreSSL, which ignores it (measured).
+            with open(os.path.join(self.dir, "sitecustomize.py"), "w") as fh:
+                fh.write("import ssl\nknown = ssl.SSLContext.load_default_certs\n"
+                         "def load(self, *args):\n    known(self, *args)\n"
+                         f"    self.load_verify_locations({paths['ca']!r})\n"
+                         "ssl.SSLContext.load_default_certs = load\n")
+            over["PYTHONPATH"] = self.dir
+        return self.run_net("reach", f"https://127.0.0.1:{server.server_address[1]}/", no_proxy="*", **over)
 
     def test_a_server_this_computer_trusts_is_reachable(self):
         r = self.reach("127.0.0.1", trusted=True)
@@ -202,7 +209,7 @@ class ReachOverHttps(Case):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        r = self.run_net("reach", f"https://127.0.0.1:{server.server_port}/", no_proxy="*")
+        r = self.run_net("reach", f"https://127.0.0.1:{server.server_address[1]}/", no_proxy="*")
         self.assertEqual(1, r.returncode, r.stdout + r.stderr)
         self.assertSaid(r, "An open port is not the server answering")
 
