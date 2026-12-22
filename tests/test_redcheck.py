@@ -55,6 +55,24 @@ class Runs(Case):
         os.chmod(path, 0o755)
         return path
 
+    def killer(self):
+        """A test command that kills redcheck itself: no handler runs, and the break stays in place."""
+        path = os.path.join(self.dir, "kill.sh")
+        with open(path, "w") as fh:
+            fh.write("#!/bin/bash\nkill -9 $PPID\nsleep 5\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def kept_copies(self):
+        """The text of every original redcheck is still keeping, wherever under the test's folder."""
+        found = []
+        for folder, _, names in os.walk(self.dir):
+            for name in names:
+                if name.startswith("redcheck-") and not name.endswith(".json") and ".edited-" not in name:
+                    with open(os.path.join(folder, name)) as fh:
+                        found.append(fh.read())
+        return found
+
 
 class RedCheck(Runs):
     def test_a_green_says_what_it_does_not_prove(self):
@@ -170,11 +188,7 @@ class RedCheck(Runs):
         original = "class Repo {\n    fun save() = dao.insert(item)\n    fun load() = dao.all()\n}\n"
         with open(source, "w") as fh:
             fh.write(original)
-        killer = os.path.join(self.dir, "kill.sh")
-        with open(killer, "w") as fh:
-            fh.write("#!/bin/bash\nkill -9 $PPID\nsleep 5\n")
-        os.chmod(killer, 0o755)
-        self.run_redcheck("--expect", "red", "--break", source, "dao.insert(item)", "Unit", "--", killer,
+        self.run_redcheck("--expect", "red", "--break", source, "dao.insert(item)", "Unit", "--", self.killer(),
                           TMPDIR=self.dir)
         with open(source) as fh:
             self.assertIn("Unit", fh.read(), "the test needs the break left in place by the kill")
@@ -183,10 +197,7 @@ class RedCheck(Runs):
                               TMPDIR=self.dir)
         self.assertEqual(2, r.returncode, r.stdout + r.stderr)
         self.assertSaid(r, "NOT RUN")
-        kept = [f for f in os.listdir(self.dir) if f.startswith("redcheck-")]
-        self.assertEqual(1, len(kept), "the copy of the original must still be there")
-        with open(os.path.join(self.dir, kept[0])) as fh:
-            self.assertEqual(original, fh.read())
+        self.assertEqual([original], self.kept_copies(), "the copy of the original must still be there")
         # Put back by hand, the copy says nothing new: the next run goes ahead and clears it.
         with open(source, "w") as fh:
             fh.write(original)
@@ -194,7 +205,7 @@ class RedCheck(Runs):
                               "--", self.runner({"build/test-results/test/TEST-a.xml": junit(FAIL)}),
                               TMPDIR=self.dir)
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
-        self.assertEqual([], [f for f in os.listdir(self.dir) if f.startswith("redcheck-")])
+        self.assertEqual([], self.kept_copies())
 
     def test_a_break_that_is_not_unique_changes_nothing(self):
         source = os.path.join(self.dir, "Repo.kt")
@@ -459,6 +470,125 @@ class TheRestOfTheRun(Runs):
                                                      junit(FAIL, "com.a.BarTest")[:200]})
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
         self.assertSaid(r, "TEST-b.xml")
+
+
+class KeptOriginal(Runs):
+    """Whatever happens during the run, nobody's text is lost and nothing false is said about it."""
+    ORIGINAL = "class Repo {\n    fun save() = dao.insert(item)\n    fun load() = dao.all()\n}\n"
+
+    def setUp(self):
+        super().setUp()
+        self.source = os.path.join(self.dir, "Repo.kt")
+        self.write(self.ORIGINAL)
+
+    def write(self, text):
+        with open(self.source, "w") as fh:
+            fh.write(text)
+
+    def text(self):
+        with open(self.source) as fh:
+            return fh.read()
+
+    def killed(self, path=None, **over):
+        over.setdefault("TMPDIR", self.dir)
+        self.run_redcheck("--expect", "red", "--break", path or self.source, "dao.insert(item)", "Unit",
+                          "--", self.killer(), **over)
+        self.assertIn("Unit", self.text(), "the test needs the break left in place by the kill")
+
+    def second_break(self, path=None, **over):
+        over.setdefault("TMPDIR", self.dir)
+        return self.run_redcheck("--expect", "red", "--break", path or self.source, "dao.all()", "emptyList()",
+                                 "--", self.runner({"build/test-results/test/TEST-a.xml": junit(FAIL)}), **over)
+
+    def command(self, script):
+        path = os.path.join(self.dir, "edit.sh")
+        report = self.runner({"build/test-results/test/TEST-a.xml": junit(FAIL)})
+        with open(path, "w") as fh:
+            fh.write(f"#!/bin/bash\n{script}\nexec {shlex.quote(report)}\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def assertStillKept(self, r):
+        self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "from an earlier run is still at")
+        self.assertEqual([self.ORIGINAL], self.kept_copies())
+
+    def test_a_kept_original_is_found_through_a_symlink(self):
+        link = os.path.join(self.dir, "Linked.kt")
+        os.symlink(self.source, link)
+        self.killed(link)
+        self.assertStillKept(self.second_break(link))
+
+    def test_a_kept_original_is_found_from_a_shell_with_another_tmpdir(self):
+        # A sandboxed shell and a normal one have different temp folders.
+        for name in ("tmp1", "tmp2"):
+            os.mkdir(os.path.join(self.dir, name))
+        self.killed(TMPDIR=os.path.join(self.dir, "tmp1"))
+        self.assertStillKept(self.second_break(TMPDIR=os.path.join(self.dir, "tmp2")))
+
+    def test_a_kept_original_is_found_in_another_letter_case(self):
+        other = os.path.join(self.dir, "repo.kt")
+        if not os.path.exists(other):
+            self.skipTest("this disk tells Repo.kt from repo.kt")
+        self.killed(other)
+        self.assertStillKept(self.second_break())
+
+    def test_one_file_broken_twice_in_two_letter_cases_is_undone(self):
+        other = os.path.join(self.dir, "repo.kt")
+        if not os.path.exists(other):
+            self.skipTest("this disk tells Repo.kt from repo.kt")
+        r = self.run_redcheck("--expect", "red", "--break", self.source, "dao.insert(item)", "Unit",
+                              "--break", other, "dao.all()", "emptyList()",
+                              "--", self.runner({"build/test-results/test/TEST-a.xml": junit(FAIL)}))
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertEqual(self.ORIGINAL, self.text())
+
+    def test_a_home_that_cannot_be_written_does_not_stop_a_break(self):
+        r = self.second_break(HOME=self.source, TMPDIR=self.dir)       # a file: no folder fits inside it
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertEqual(self.ORIGINAL, self.text())
+
+    def test_an_edit_saved_during_the_run_is_not_thrown_away(self):
+        r = self.run_redcheck("--expect", "red", "--break", self.source, "dao.insert(item)", "Unit", "--",
+                              self.command(f"echo '// saved from the IDE' >> {shlex.quote(self.source)}"))
+        self.assertEqual(self.ORIGINAL, self.text())
+        self.assertIn("changed during the run", r.stdout)
+        self.assertIn("changed during the run", r.stderr)
+        saved = [os.path.join(d, f) for d, _, fs in os.walk(self.dir) for f in fs if ".edited-" in f]
+        self.assertEqual(1, len(saved), r.stdout)
+        self.assertIn(saved[0], r.stdout)
+        with open(saved[0]) as fh:
+            self.assertIn("// saved from the IDE", fh.read())
+
+    def test_a_file_left_as_broken_says_nothing_about_an_edit(self):
+        r = self.second_break()
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertNotIn("changed during the run", r.stdout + r.stderr)
+
+    def test_new_work_after_a_killed_run_is_never_told_to_be_overwritten(self):
+        self.killed()
+        self.write(self.ORIGINAL + "// MY NEW FIX\n")
+        r = self.second_break()
+        self.assertStillKept(r)
+        self.assertNotIn("cp ", r.stderr, "that copy is older than the work in the file")
+        self.assertSaid(r, "diff ")
+
+    def test_a_break_still_in_place_is_told_how_to_be_undone(self):
+        self.killed()
+        r = self.second_break()
+        self.assertStillKept(r)
+        self.assertSaid(r, "with its break in place")
+        self.assertSaid(r, "cp ")
+
+    def test_a_file_that_cannot_be_written_is_refused_not_reported_as_left_broken(self):
+        os.chmod(self.source, 0o444)
+        if os.access(self.source, os.W_OK):
+            self.skipTest("this user writes read-only files")
+        r = self.second_break()
+        self.assertEqual(2, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "Permission denied")
+        self.assertNotIn("BREAK NOT UNDONE", r.stderr)
+        self.assertEqual([], self.kept_copies())
 
 
 if __name__ == "__main__":

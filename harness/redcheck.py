@@ -33,7 +33,9 @@ anything else written during the run is named.
 once in FILE, and the file is written back byte for byte and checked — after this script's own
 `--timeout`, after Ctrl-C, and after a SIGTERM or SIGHUP. A copy of every original is written **before
 the first byte changes** and its path is printed, so even a kill no handler survives (SIGKILL, or the
-tool that launched this one timing out) leaves the original somewhere. Give the caller a timeout above
+tool that launched this one timing out) leaves the original in `~/.qa-campaign/redcheck` (the temp folder
+when the home cannot be written). A version of the file somebody saved during the run is kept there too,
+and named. Give the caller a timeout above
 `--timeout`, or run this in the background: whoever kills this process wins. Repeat it for a break that spans several places. Breaking and restoring by hand is where it goes
 wrong: a shell loop that didn't split its file list left four files broken after a correct red, and
 only a failed `cp` gave it away (measured).
@@ -50,8 +52,9 @@ import argparse
 import datetime
 import glob
 import hashlib
-import re
+import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -61,40 +64,111 @@ import types
 import xml.etree.ElementTree as ET
 
 
-def keep_path(path):
-    return os.path.join(tempfile.gettempdir(),
-                        "redcheck-" + hashlib.sha256(os.path.realpath(path).encode()).hexdigest()[:12]
-                        + "-" + os.path.basename(path))
+# Where the originals wait while a break is in place. A fixed folder first: a sandboxed shell and a normal
+# one have different temp folders, and the run after a kill did not find the copy the first one had left.
+# The temp folder is for a home that cannot be written — and is where copies used to go.
+def keep_folders():
+    return [os.path.expanduser("~/.qa-campaign/redcheck"), tempfile.gettempdir()]
+
+
+def keep_name(path):
+    return ("redcheck-" + hashlib.sha256(os.path.realpath(path).encode()).hexdigest()[:12]
+            + "-" + os.path.basename(path))
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Kept:
+    """One original: its bytes, the copy on disk, and every broken text this run gave the file.
+
+    Beside the copy, `<copy>.json` says which file it is of and what the breaks looked like: a name alone
+    missed the copy when the same file came back through another letter case, and could not tell a break
+    still in place from work done since.
+    """
+
+    def __init__(self, path, data):
+        self.path, self.data, self.broken = path, data, []
+        for folder in keep_folders():
+            self.copy = os.path.join(folder, keep_name(path))
+            try:
+                os.makedirs(folder, exist_ok=True)
+                with open(self.copy, "wb") as fh:
+                    fh.write(data)
+                self.about()
+                return
+            except OSError as e:
+                failed = e
+        raise failed
+
+    def about(self):
+        with open(self.copy + ".json", "w") as fh:
+            json.dump({"path": self.path, "broken": [digest(b) for b in self.broken]}, fh)
+
+    def write_break(self, data):
+        self.broken.append(data)
+        self.about()                       # before the file: a kill can land between the two
+        with open(self.path, "wb") as fh:
+            fh.write(data)
+
+
+def drop(copy):
+    for path in (copy, copy + ".json"):
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def kept_before(path):
+    """Copies earlier runs left of this file: [(copy, the hashes of its broken texts)]."""
+    found = []
+    for copy in (c for folder in keep_folders() for c in glob.glob(os.path.join(glob.escape(folder), "redcheck-*"))):
+        if copy.endswith(".json") or ".edited-" in copy:
+            continue
+        try:
+            with open(copy + ".json") as fh:
+                about = json.load(fh)
+            same = os.path.samefile(about["path"], path)
+        except (OSError, ValueError, KeyError, TypeError):
+            about, same = {}, False
+        if same or os.path.basename(copy) == keep_name(os.path.realpath(path)):
+            found.append((copy, about.get("broken", [])))
+    return found
 
 
 def apply_breaks(breaks):
-    """Apply every --break; return {path: original bytes}. Refuses — putting back what it already
-    changed — unless each OLD is found exactly once.
+    """Apply every --break; return the originals. Refuses — putting back what it already changed —
+    unless each OLD is found exactly once.
 
     The copy of each original is written BEFORE anything changes: no handler runs on SIGKILL, and the
     tool that launched this one can time out and kill it — SIGTERM and SIGHUP left the source broken
     with no copy anywhere (measured).
     """
-    originals = {}
+    originals = []
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(2))
     for path, _, _ in breaks or []:
-        keep = keep_path(path)
-        if not os.path.exists(keep):
-            continue
-        # A copy still there means an earlier run was killed with its break in place, and the copy is
-        # the only original. This used to print a note and carry on: a second run with another break on
-        # the same file saved the BROKEN text over the copy, "restored" that, and deleted it (measured).
-        try:
-            same = open(keep, "rb").read() == open(path, "rb").read()
-        except OSError:
-            same = False
-        if same:
-            os.remove(keep)                # put back by hand since: the copy says nothing new
-            continue
-        refuse(f"--break {path}: a copy of its original from an earlier run is still at {keep}, and the "
-               "file is different now — that run was stopped with its break in place. Put the original "
-               f"back first (`cp {keep} {path}`, or your version control), then run this again.")
+        for keep, broken in kept_before(path):
+            # A copy still there means an earlier run was killed with its break in place, and the copy is
+            # the only original. This used to print a note and carry on: a second run with another break on
+            # the same file saved the BROKEN text over the copy, "restored" that, and deleted it (measured).
+            try:
+                with open(keep, "rb") as was, open(path, "rb") as now:
+                    was, now = was.read(), now.read()
+            except OSError:
+                was, now = b"", None
+            if was == now:
+                drop(keep)                 # put back by hand since: the copy says nothing new
+                continue
+            still = f"--break {path}: a copy of its original from an earlier run is still at {keep}, and the file "
+            if now is None or digest(now) in broken:
+                refuse(still + "is different now — that run was stopped with its break in place. Put the original "
+                       f"back first (`cp {keep} {path}`, or your version control), then run this again.")
+            # Restored and worked on since, as far as anyone can tell: the copy is OLDER than the file, and
+            # copying it back was the advice here, over somebody's new work.
+            refuse(still + "is neither that original nor that run's break: it has changed since. Look at "
+                   f"`diff {keep} {path}`. If no break is left in the file, delete the copy (`rm {keep}`) and run "
+                   "this again; if one is, undo it by hand and keep the rest.")
     try:
         for path, old, new in breaks or []:
             # One file, one original: `Repo.kt` and `./Repo.kt` kept as two made the second "original"
@@ -108,17 +182,20 @@ def apply_breaks(breaks):
                 refuse(f"--break {path}: OLD and NEW differ only in whitespace — that mutates nothing")
             if not os.path.isfile(path):
                 refuse(f"--break {path}: no such file")
-            data = open(path, "rb").read()
-            n = data.count(old.encode())
-            if n != 1:
-                refuse(f"--break {path}: OLD appears {n} times, not once — make it unique")
-            if path not in originals:
-                originals[path] = data
-                with open(keep_path(path), "wb") as fh:
-                    fh.write(data)
-                print(f"break: {path} — original kept at {keep_path(path)}", file=sys.stderr)
-            with open(path, "wb") as fh:
-                fh.write(data.replace(old.encode(), new.encode(), 1))
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                n = data.count(old.encode())
+                if n != 1:
+                    refuse(f"--break {path}: OLD appears {n} times, not once — make it unique")
+                kept = next((k for k in originals if os.path.samefile(k.path, path)), None)
+                if kept is None:
+                    kept = Kept(path, data)
+                    originals.append(kept)
+                    print(f"break: {path} — original kept at {kept.copy}", file=sys.stderr)
+                kept.write_break(data.replace(old.encode(), new.encode(), 1))
+            except OSError as e:
+                refuse(f"--break {path}: could not make the break — {e.strerror or e} ({e.filename or path})")
     except BaseException:
         restore(originals)
         raise
@@ -132,21 +209,44 @@ def refuse(message):
 
 
 def restore(originals):
-    """Write every broken file back and check it is byte for byte the original. A copy of each
-    original is kept in the temp folder until that check passes."""
+    """Write every broken file back and check it is byte for byte the original. The copy of each
+    original is kept until that check passes."""
     failed = []
-    for path, data in originals.items():
-        keep = keep_path(path)
+    for kept in originals:
+        path, data = kept.path, kept.data
         try:
-            with open(path, "wb") as fh:
-                fh.write(data)
-            ok = open(path, "rb").read() == data
+            with open(path, "rb") as fh:
+                now = fh.read()
         except OSError:
-            ok = False
+            now = None                     # gone, or unreadable: putting it back is what matters
+        if now is not None and now != data and now not in kept.broken:
+            # A run takes minutes in a tree somebody may have open: their save went with the break, and
+            # "back byte for byte" was all it said.
+            try:
+                fd, edited = tempfile.mkstemp(prefix=os.path.basename(kept.copy) + ".edited-",
+                                              dir=os.path.dirname(kept.copy))
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(now)
+                where = f"that version is at {edited} (the break may still be in it)"
+            except OSError as e:
+                where = f"that version could NOT be saved ({e.strerror or e})"
+            for stream in (sys.stdout, sys.stderr):
+                print(f"⚠️ {path} changed during the run — an editor, a formatter, another agent: {where}. "
+                      "The original is going back in its place, so take your change from there. The run may "
+                      "have compiled the changed file: do not trust its colour.", file=stream)
+        ok = now == data                   # never changed (a read-only file): nothing to put back
+        if not ok:
+            try:
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                with open(path, "rb") as fh:
+                    ok = fh.read() == data
+            except OSError:
+                ok = False
         if ok:
-            os.remove(keep)
+            drop(kept.copy)
         else:
-            failed.append(f"{path} (original kept at {keep})")
+            failed.append(f"{path} (original kept at {kept.copy})")
     if failed:
         print("BREAK NOT UNDONE — put these back before anything else: " + "; ".join(failed), file=sys.stderr)
         raise SystemExit(3)
