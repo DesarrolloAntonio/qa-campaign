@@ -46,7 +46,10 @@ once `devices` lists anything, refuses any device that is not on the list.
 """
 import argparse
 import datetime
+import fcntl
+import functools
 import hashlib
+import heapq
 import html
 import os
 import re
@@ -57,6 +60,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 import json
@@ -133,6 +137,14 @@ if APP_PKGS and DEFAULT_PKG and DEFAULT_PKG not in APP_PKGS:
 _PREFIX_OK = False
 
 
+def config_list(value, key):
+    """A setting that guards something is a list or a refusal: `"managedDevices": "phone"` became the set
+    of its letters, matched nothing, and the managed phone was rotated without a word (measured)."""
+    if value and not isinstance(value, list):
+        raise SystemExit(f"`{key}` in {CONFIG_PATH} must be a list — write {json.dumps([value])}, not {json.dumps(value)}")
+    return [str(v) for v in value or []]
+
+
 def is_app(pkg):
     """Does a node's package belong to the app under test?"""
     if APP_PKGS:
@@ -160,12 +172,11 @@ def require_one_app():
 # `_` are comments. Once this lists anything, no other device is touched (see require_device).
 DEVICES = {k: v for k, v in CONFIG.get("devices", {}).items() if not k.startswith("_")} \
     if isinstance(CONFIG.get("devices"), dict) else {}
-CLAIM = True  # `release` and `serial` look without stamping the device
 DEVICE_TMP = "/data/local/tmp"
 # Devices that are not the campaign's to alter — a managed work phone, someone's own phone. Aliases or
 # serials. Commands that change device-wide settings or clear shared buffers refuse on them unless
 # --allow-device-change: the harness used to assume every test device was disposable (measured).
-MANAGED = set(CONFIG.get("managedDevices") or [])
+MANAGED = set(config_list(CONFIG.get("managedDevices"), "managedDevices"))
 DEVICE_CHANGING = ("rotate", "size", "demo", "clear-crashes")
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
@@ -214,15 +225,14 @@ def require_device():
         # A work or personal phone plugged into the same machine answers too, and with a single
         # device attached adb picks it without being asked. A listed `devices` is the allow-list.
         serial = subprocess.run([ADB, "get-serialno"], capture_output=True, timeout=20).stdout.decode(errors="replace").strip()
-        if DEVICES and serial not in {resolve_device(v) for v in DEVICES.values()}:
+        if DEVICES and not aliases_of(serial, DEVICES):
             listed = ", ".join(f"{k}={v}" for k, v in sorted(DEVICES.items()))
             raise SystemExit(
                 f"refusing {serial or 'the connected device'}: it is not in `devices` in {CONFIG_PATH} ({listed}). "
                 "The campaign never touches a device it was not given — pass --device <alias>, or add it to the list "
                 "if it really is a test device."
             )
-        if CLAIM:
-            claim_device(serial)
+        claim_device(serial)
         return
     attached = subprocess.run([ADB, "devices"], capture_output=True, timeout=20).stdout.decode(errors="replace").strip()
     serial = os.environ.get("ANDROID_SERIAL") or "(none — set --device, --serial or ANDROID_SERIAL)"
@@ -788,31 +798,63 @@ def state(sel, expect=None):
 LOG_HEADER_RE = re.compile(r"^(\S+ \S+\s+\d+\s+\d+ [VDIWEFA] .*?: )(.*)$")
 
 
+def app_processes(pkg):
+    """pid → name of every process of the app. A service can run in one of its own (`pkg:sync`), and `pidof`
+    gave the main one only: a token logged there came back as "no log lines" (seen on the stub)."""
+    found = {pid: pkg for pid in shell("pidof", pkg, check=False).split()}
+    for line in shell("ps", "-A", "-o", "PID,NAME", check=False).splitlines():
+        pid, _, name = line.strip().partition(" ")
+        name = name.strip()
+        if pid.isdigit() and (name == pkg or name.startswith(pkg + ":")):
+            found[pid] = name
+    return found
+
+
 def app_log(pkg, lines=300, grep=None):
     """
-    The log of the app's RUNNING process, with secret-looking values hidden (keys, JWTs, and the
+    The log of the app's RUNNING processes, with secret-looking values hidden (keys, JWTs, and the
     project's own `android.secretKeys`). A campaign's first P0 lived in logcat, and reading it by hand
     printed a real NFC card id into the transcript and cleared the phone's log with `logcat -c`
     (measured). This reads, filters by the app's pid, hides, and never clears.
     """
-    pids = shell("pidof", pkg, check=False).split()
-    if not pids:
+    processes = app_processes(pkg)
+    if not processes:
         raise SystemExit(f"{pkg} is not running — launch it first: `log` reads the running process only")
-    out = adb("logcat", f"--pid={pids[0]}", "-t", str(lines))
+    logs, streams = [], {}
+    for pid in processes:
+        stamp, lines_read = "", []
+        logs.append(lines_read)
+        for line in adb("logcat", f"--pid={pid}", "-t", str(lines)).splitlines():
+            # Hide inside the message only: the "Tag : " header reads like "key: value", and a tag named
+            # RtrSession hid the word after it (measured here, on a fake log, before shipping).
+            m = LOG_HEADER_RE.match(line)
+            head, message = m.groups() if m else ("", line)
+            stamp = head[:18] or stamp
+            lines_read.append((stamp, head, message))
+    # Merged, not sorted: one process keeps its own order also when the clock is set back.
+    read = list(heapq.merge(*logs, key=lambda entry: entry[0]))
+    for i, (_, head, _) in enumerate(read):
+        streams.setdefault(head[18:], []).append(i)
+    messages = [message for _, _, message in read]
+    for same_tag in streams.values():
+        # JSON printed over several lines has its secret key on one line and the value on another.
+        joined = hide_json(LINE_BREAK.join(messages[i] for i in same_tag))
+        for i, message in zip(same_tag, joined.split(LINE_BREAK)):
+            messages[i] = hide_secrets_in_text(message, inline=True)
     shown_any = False
-    for line in out.splitlines():
-        # Hide inside the message only: the "Tag : " header reads like "key: value", and a tag named
-        # RtrSession hid the word after it (measured here, on a fake log, before shipping).
-        head = LOG_HEADER_RE.match(line)
-        shown = (head.group(1) + hide_secrets_in_text(head.group(2), inline=True)) if head else hide_secrets_in_text(line, inline=True)
+    for (_, head, _), message in zip(read, messages):
+        shown = head + message
         # Filter AFTER hiding: grepping the raw line let `--grep <the secret>` confirm a value by
         # whether anything came back (audit). Grepping by key name still works on the hidden text.
         if grep and grep.lower() not in shown.lower():
             continue
         print(shown)
         shown_any = True
+    who = f"pid {next(iter(processes))}" if len(processes) == 1 else ", ".join(f"{p} {n}" for p, n in processes.items())
     if not shown_any:
-        print(f"(no log lines{' matching ' + repr(grep) if grep else ''} from pid {pids[0]})", file=sys.stderr)
+        print(f"(no log lines{' matching ' + repr(grep) if grep else ''} from {who})", file=sys.stderr)
+    elif len(processes) > 1:
+        print(f"(read, {lines} lines each: {who})", file=sys.stderr)
 
 
 def keyboard_state():
@@ -1325,64 +1367,172 @@ SECRET_JOINED = ("apikey", "privatekey", "accesskey", "secretkey", "encryptionke
                  "password", "passwd", "passphrase", "passcode", "secret", "token", "credential",
                  "sessionid", "sessid")
 # Project words that are credentials HERE — an NFC card id that signs a driver in, an employee number.
-SECRET_PARTS |= {w.lower() for w in (CONFIG.get("android", {}).get("secretKeys") or [])}
+# A listed word is looked for in the whole name with its separators taken out: compared with the parts
+# only, `personalNumber` or `idnummer` could never match anything (measured). Three letters or fewer still
+# match a whole part only — `tan` sits inside `distance`.
+OWN_WORDS = {re.sub(r"[\W\d_]", "", w.lower()) for w in config_list(ANDROID.get("secretKeys"), "android.secretKeys")} - {""}
+SECRET_PARTS |= OWN_WORDS
+SECRET_JOINED += tuple(w for w in OWN_WORDS if len(w) > 3)
 JWT_RE = re.compile(r"eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}")
-ESCAPED_JSON_RE = re.compile(r'\\"(?P<key>[^"\\]+)\\"\s*:\s*(?P<val>\\"(?:[^"\\]|\\[^"])*?\\"|[^,}\]\s\\]+)')
 # A value that looks random: 32+ characters mixing lower case, upper case and digits (base64 / opaque
 # session ids). Hex-only hashes and UUIDs don't match, so ids and checksums stay readable.
 TOKEN_SHAPE_RE = re.compile(r"(?<![\w\-/.])(?=[A-Za-z0-9_\-+/]*[a-z])(?=[A-Za-z0-9_\-+/]*[A-Z])(?=[A-Za-z0-9_\-+/]*\d)[A-Za-z0-9_\-+/]{32,}={0,2}(?![\w\-/.])")
 HIDDEN = "<hidden>"
 
 
-def looks_secret(name):
-    flat = re.sub(r"[^a-z]", "", name.lower())
+@functools.lru_cache(maxsize=4096)                          # a JSON column asks about the same keys on every row
+def secret_words(name):
+    """The words that make a name look like a credential's; none for an ordinary one."""
+    flat = re.sub(r"[\W\d_]", "", name.lower())
     parts = {p.lower() for p in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", re.sub(r"[_\-.\s]+", " ", name))}
     # Plurals too: a project listed `pin` as its secret word and the log printed `"pins": {…}`
     # (measured). One trailing "s" only — nothing else about the word changes.
     parts |= {p[:-1] for p in parts if p.endswith("s")}
-    return bool(parts & SECRET_PARTS) or any(j in flat for j in SECRET_JOINED)
+    return frozenset(parts & SECRET_PARTS) | {j for j in SECRET_JOINED if j in flat}
 
 
-def hide_secret_containers(text):
-    """Hides a whole `{…}` or `[…]` whose KEY is secret-looking.
+def looks_secret(name):
+    return bool(secret_words(name))
 
-    Key-by-key masking misses the values inside: a log line carried `"pins":{"user":…,"truck":…}` and
-    printed every pin in clear, because the inner keys are innocent words (measured). Whatever is
-    under a secret key is secret, however deep.
+
+def holds_nothing(value):
+    """Empty, a flag or a null: not a secret, and hiding it makes a logout read like a session left behind.
+    The brackets after it are the line's (`Session(user=ana, token=null)`)."""
+    value = value.strip("\\\"' \t\r\n")
+    return (value.rstrip(")]}.") in ("", "true", "false", "null", "None")
+            or re.fullmatch(r"\{\s*\}|\[\s*\]", value) is not None)
+
+
+# `app_log` joins the messages of one tag with this, so JSON printed over several lines is read as one.
+LINE_BREAK = "\x1e"
+JSON_KEY_RE = re.compile(r'(?P<q>\\*")(?P<key>[^"\\]+)(?P=q)\s*:\s*')
+JSON_NAME_AFTER_RE = re.compile(r'[^{}\[\]]{0,2000}?\\*"(?:name|key)\\*"\s*:\s*\\*"(?P<name>[^"\\]+)')
+JSON_TOKEN_RE = re.compile(r'''\\*["']|[\[\]{}\x1e]''')
+JSON_BARE_RE = re.compile(r'[^,}\]\s\\"<]*')
+# Pretty-printed JSON goes on with an indented line, a quote or a closing bracket. Anything else is the
+# next message, and an object the log cut short must not swallow it.
+JSON_GOES_ON_RE = re.compile(r'[\s"}\]]')
+
+
+def value_end(text, start, slashes=0):
+    """Where the JSON value at `start` ends. `slashes` is how many backslashes come before each of its
+    quotes: 0 in plain JSON, 1 for JSON kept in a string, 3 for JSON in a string in a string.
+
+    An object or a list is one value: what is under a secret key is secret however deep, and the keys inside
+    are innocent words (`"pins":{"user":…}` printed every pin — measured). One that never closes — logcat
+    cuts a line at ~4000 bytes — goes to the end.
     """
-    out, i = [], 0
-    for m in re.finditer(r'\\?"(?P<key>[^"\\]+)\\?"\s*:\s*(?=[\[{])', text):
-        if m.end() < i or not looks_secret(m.group("key")):
+    first = JSON_TOKEN_RE.match(text, start)
+    if not first or first.group() in ("]", "}", LINE_BREAK) or (first.group() not in "[{" and len(first.group()) != slashes + 1):
+        return JSON_BARE_RE.match(text, start).end()
+    quote, depth = None, 0
+    for m in JSON_TOKEN_RE.finditer(text, start):
+        token = m.group()
+        if token == LINE_BREAK:                              # no string goes over a line: it was cut
+            if not depth or not JSON_GOES_ON_RE.match(text, m.end()):
+                return m.start()
+            quote = None
+        elif token in "[]{}":
+            if not quote:
+                depth += 1 if token in "[{" else -1
+                if depth <= 0:
+                    return m.end()
+        elif len(token) <= slashes and token[-1] == '"':     # the string this JSON is kept in ends here
+            return m.start()
+        elif (len(token) - 1) % (2 * slashes + 2) == slashes and quote in (None, token[-1]):
+            quote = None if quote else token[-1]
+            if not quote and not depth:
+                return m.end()
+    return len(text)
+
+
+def replace_in_json(text, stand_in):
+    """`text` with every value under a secret-looking JSON key replaced by `stand_in(value)`, and nothing
+    else touched — at any depth of escaping, because a session is often JSON kept inside a string
+    (`{"user": "{\\"sessionId\\":…}"}`: the outer key is innocent — measured)."""
+    out, done, pos, named = [], 0, 0, None
+    while True:
+        m = JSON_KEY_RE.search(text, pos)
+        if not m:
+            return "".join(out) + text[done:]
+        key, start, slashes = m.group("key"), m.end(), len(m.group("q")) - 1
+        pos, secret = start, looks_secret(key)
+        if key in ("name", "key"):
+            # {"name":"Authorization","value":"Bearer …"}: HTTP inspectors and HAR files keep headers so, in
+            # either order, and the word that says it is a secret is the other field's value.
+            end = start if text[start:start + 1] in ("{", "[") else value_end(text, start, slashes)
+            named = end if looks_secret(text[start:end]) else None
+        elif key == "value" and not secret:
+            secret = named is not None and not re.search(r"[{}\[\]]", text[named:m.start()])
+            after = not secret and JSON_NAME_AFTER_RE.match(text, value_end(text, start, slashes))
+            secret = secret or bool(after) and looks_secret(after.group("name"))
+        if not secret:
             continue
-        open_ch = text[m.end()]
-        close_ch = "}" if open_ch == "{" else "]"
-        depth, j, in_str, esc = 0, m.end(), False, False
-        while j < len(text):
-            c = text[j]
-            if in_str:
-                if esc:
-                    esc = False
-                elif c == "\\":
-                    esc = True
-                elif c == '"':
-                    in_str = False
-            elif c == '"':
-                in_str = True
-            elif c == open_ch:
-                depth += 1
-            elif c == close_ch:
-                depth -= 1
-                if depth == 0:
-                    j += 1
-                    break
-            j += 1
+        end = value_end(text, start, slashes)
+        value = text[start:end]
+        if not holds_nothing(value):
+            out += [text[done:start], stand_in(value)]
+            done = pos = end
+
+
+def hide_json(text):
+    # A line that was hidden is still a line: the log prints one for each it read.
+    return replace_in_json(text, lambda value: HIDDEN + (LINE_BREAK + HIDDEN) * value.count(LINE_BREAK))
+
+
+def hide_xml(text):
+    """shared_prefs: `<string name="auth_token">value</string>`, `<string name="token" value="…" />`, and a
+    string set, whose values are children — `<set name="auth_tokens">` printed every one (measured)."""
+    def sub(m):
+        if not looks_secret(m.group("key")) or holds_nothing(m.group("val")):
+            return m.group(0)
+        return m.group(1) + HIDDEN + m.group("end")
+
+    text = re.sub(r'(<set name="(?P<key>[^"]+)"[^>]*(?<!/)>)(?P<val>.*?)(?P<end></set>)', sub, text, flags=re.S)
+    text = re.sub(r'(name="(?P<key>[^"]+)"[^>]*(?<!/)>)(?P<val>[^<]*)(?P<end><)', sub, text)
+    return re.sub(r'(name="(?P<key>[^"]+)"[^>]*?value=")(?P<val>[^"]*)(?P<end>")', sub, text)
+
+
+URL_RE = re.compile(r"""[^\s"'<>\\,;{}]*""")               # as far as minified JSON, which has no spaces, goes on after it
+INLINE_KEY_RE = re.compile(r"""\b(?P<key>[A-Za-z_][\w.\-]*)(?P<q>["']?)\s*(?P<sep>[=:])\s*""")
+# A quoted value, then a hex id with spaces (nfcId=04 a1 b2 c3), then one word. `&` ends a word too: a form
+# body is `grant_type=refresh&refresh_token=abc` on one line. The quote that closes a label (`"Password:","x"`)
+# opens no value.
+INLINE_VALUE_RE = re.compile(r"""(?!["']\s*[,}\]]\s*(?:["'{}\],]|\w+["']?\s*[:=]|$))"""
+                             r"""(?:"(?:[^"\\\n]|\\.)*(?:"|$|(?=\n))|'(?:[^'\\\n]|\\.)*(?:'|$|(?=\n)))"""
+                             r"""|[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2})+|[^\s,;&}\]"'<]+""")
+# A password carries punctuation — `password=ab,cd9!` printed `,cd9!` — so it ends only where the line shows
+# another field, a closing quote or bracket, or a space. Where it would end at once there is none (`password=, user=ana`).
+PASSWORD_END = r"""[)\]}"',;.]*(?:\s|$)|&|[,;][\w.\-]+["']?\s*[=:]|\\*["']\s*[,:}\]]|</"""
+PASSWORD_VALUE_RE = re.compile(rf"""(?!{PASSWORD_END})[^\s&"'<{{\[][^\s&]*?(?={PASSWORD_END})""")
+
+
+def hide_inline(text):
+    """`key=value` and `key: value` anywhere in a line. An innocent key does not use up what follows it:
+    `url=https://x/?token=…` and `Login failed: password=…` hold the secret in its value, and both printed."""
+    out, done, pos, url_end = [], 0, 0, 0
+    while True:
+        m = INLINE_KEY_RE.search(text, pos)
+        if not m:
+            return "".join(out) + text[done:]
+        pos = start = m.end()
+        if text.startswith("//", start):
+            url_end = URL_RE.match(text, start).end()
+        # A colon after `"key"` is JSON, and `hide_json` has read its value: here `null,"user"` was a password.
+        # Inside a URL it is a port or part of the path: `https://auth.example.com:8443/v1`.
+        if not looks_secret(m.group("key")) or (m.group("sep") == ":" and (m.group("q") == '"' or m.start() < url_end)):
+            continue
+        if text[start:start + 1] in ("{", "["):
+            end = value_end(text + "\n", start)
+            if end > len(text):                              # never closed: this line, not the rest of the file
+                end = start + len(text[start:].split("\n", 1)[0])
         else:
-            continue  # never closed: leave it alone
-        out.append(text[i:m.end()])
-        out.append(HIDDEN)
-        i = j
-    out.append(text[i:])
-    return "".join(out)
+            value = (PASSWORD_VALUE_RE.match(text, start) if re.search("pass|pwd", m.group("key").lower()) else None) \
+                or INLINE_VALUE_RE.match(text, start)
+            end = value.end() if value else start
+        if end > start and not holds_nothing(text[start:end]):
+            out += [text[done:start], HIDDEN]
+            done = pos = end
 
 
 def hide_secrets_in_text(text, inline=False):
@@ -1391,47 +1541,22 @@ def hide_secrets_in_text(text, inline=False):
     XML, JSON, key=value — and any JWT anywhere. Anything else that holds a credential must be read
     by a project-side reader that does the same (R11): the STORE oracle never prints a credential.
     """
-    def keyed(pattern, value_group):
-        def sub(m):
-            value = m.group(value_group).strip('"').strip()
-            if not looks_secret(m.group("key")) or value in ("", "true", "false"):  # a flag is not a secret
-                return m.group(0)
-            s, e = m.span(value_group)
-            return m.string[m.start():s] + HIDDEN + m.string[e:m.end()]
-        return pattern, sub
-
-    rules = [
-        # <string name="auth_token">value</string>
-        keyed(re.compile(r'name="(?P<key>[^"]+)"[^>]*(?<!/)>(?P<val>[^<]*)<'), "val"),
-        # <string name="token" value="…" />
-        keyed(re.compile(r'name="(?P<key>[^"]+)"[^>]*?value="(?P<val>[^"]*)"'), "val"),
-        # "password": "…"   /   "token": 123
-        keyed(re.compile(r'"(?P<key>[^"]+)"\s*:\s*(?P<val>"(?:[^"\\]|\\.)*"|[^,}\]\s]+)'), "val"),
-        # password=…   /   token: …
-        keyed(re.compile(r'^(?P<ind>\s*)(?P<key>[\w.\-]+)\s*[=:]\s*(?P<val>.+)$', re.M), "val"),
-        # …inside a log line: nfcId=04 a1 b2 c3, token: abc — a hex id with spaces is one value.
-        # `&` ends a value too: a form body is `grant_type=refresh&refresh_token=abc` on one line.
-        keyed(re.compile(r'(?P<key>\b[A-Za-z][\w.\-]*)\s*[=:]\s*(?P<val>(?:[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2})+)|[^\s,;&}\]"\'<]+)'), "val"),
-    ]
     # An HTTP auth header: the credential follows a scheme word, so the key/value rules hide the
     # scheme and print the credential (measured on `Authorization: Token <40 hex>`, which no shape
     # rule catches). Everything after the colon goes.
-    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|cookie|set-cookie)(\s*[:=]\s*)\S[^\r\n]*',
+    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|cookie|set-cookie)(\s*[:=]\s*)(?!(?:null|None)\b)\S[^\r\n]*',
                   lambda m: m.group(1) + m.group(2) + HIDDEN, text)
-    # JSON stored INSIDE a string — {"user": "{\\"sessionId\\":\\"…\\"}"}, a common Multiplatform
-    # Settings / SharedPreferences shape: the outer key "user" looks harmless and the session id inside
-    # printed (measured). Same rules on the escaped form, and tokens hidden by their SHAPE too.
-    text = ESCAPED_JSON_RE.sub(lambda m: m.group(0) if not looks_secret(m.group("key")) or not m.group("val").strip('\\"')
-                               else m.group(0)[:m.start("val") - m.start()] + HIDDEN, text)
+    # https://ana:password@host
+    text = re.sub(r"""(://[^/\s:@?#]*:)[^/\s?#"'<\\]+(?=@)""", lambda m: m.group(1) + HIDDEN, text)
     text = TOKEN_SHAPE_RE.sub(HIDDEN, text)
-    text = hide_secret_containers(text)
-    if inline:
-        # A log message: "key = rest of the line" is not a value here — "token: <jwt>, user=John" hid the
-        # user too (measured on a fake log). Only the in-line rule and the structured ones apply.
-        rules = rules[:3] + rules[4:]
-    for pattern, sub in rules:
-        text = pattern.sub(sub, text)
-    return JWT_RE.sub(HIDDEN, text)
+    text = hide_xml(hide_json(text))
+    if not inline:
+        # A line of its own: password=…   /   token: … In a log message "key = rest of the line" is not a
+        # value — "token: <jwt>, user=John" hid the user too (measured on a fake log).
+        text = re.sub(r"^(\s*(?P<key>[\w.\-]+)\s*[=:]\s*)(?P<val>.+)$",
+                      lambda m: m.group(1) + HIDDEN if looks_secret(m.group("key")) and not holds_nothing(m.group("val"))
+                      else m.group(0), text, flags=re.M)
+    return JWT_RE.sub(HIDDEN, hide_inline(text))
 
 
 def store_path(alias, table, what):
@@ -1467,17 +1592,20 @@ def require_run_as(pkg):
 
 def read_app_file(rel, pkg):
     """The bytes of a file in the app's data folder, or None when it is not there."""
-    data = adb("exec-out", "run-as", pkg, "cat", rel, binary=True, check=False)
+    data = adb("exec-out", "run-as", pkg, "cat", shlex.quote(rel), binary=True, check=False)
     # A refusal or a missing file comes back as TEXT on this channel; written to disk it becomes
-    # "file is not a database" — measured. Never take it for content.
-    if not data or data.startswith((b"cat:", b"run-as:")) or b"No such file" in data[:200]:
-        return None
-    return data
+    # "file is not a database" — measured. Never take it for content. But a store emptied on logout is no
+    # bytes at all, and a log can hold those very words: then the folder says whether the file is there.
+    refused = data.startswith((b"cat:", b"run-as:"))
+    if data and not refused and b"No such file" not in data[:200]:
+        return data
+    sizes = [size for size, path in list_app_files(pkg, rel) if path == rel]
+    return data if sizes and (sizes[0] == len(data) or data and not refused) else None
 
 
 def list_app_files(pkg, folder="."):
     """(size, path) of every file under `folder` in the app's data folder, or [] when it is not there."""
-    out = adb("shell", "run-as", pkg, "find", folder, "-type", "f", "-exec", "stat", "-c", "'%s %n'", "{}", "+",
+    out = adb("shell", "run-as", pkg, "find", shlex.quote(folder), "-type", "f", "-exec", "stat", "-c", "'%s %n'", "{}", "+",
               check=False, with_stderr=True)
     rows = []
     for line in out.splitlines():
@@ -1495,6 +1623,15 @@ def not_there(rel, pkg):
             "`ui.py files` lists every file the app has.")
 
 
+def read_wal(rel, pkg, header=False):
+    """The database's `-wal`, or its header only; nothing when there is none (an error is text: no magic number).
+    `dd`, not `head -c`: toybox has `-c` since October 2017, after Android 8. What it reports comes on the same channel, after the bytes."""
+    wal = shlex.quote(rel + "-wal")
+    data = adb("exec-out", "run-as", pkg, *(("dd", "bs=32", "count=1", "if=" + wal) if header else ("cat", wal)),
+               binary=True, check=False)
+    return (data[:32] if header else data) if data[:3] == b"\x37\x7f\x06" else b""
+
+
 def pull_db(alias, pkg=DEFAULT_PKG):
     """
     Copies one of the app's SQLite databases to a temp dir, **including its `-wal`** — without it you
@@ -1502,17 +1639,24 @@ def pull_db(alias, pkg=DEFAULT_PKG):
     """
     rel = store_path(alias, DBS, "database")
     require_run_as(pkg)
-    tmp = tempfile.mkdtemp(prefix="qa_db_")
-    name = os.path.basename(rel)
-    for suffix in ("", "-wal", "-shm"):
-        data = read_app_file(rel + suffix, pkg)
-        if data:
-            with open(os.path.join(tmp, name + suffix), "wb") as f:
-                f.write(data)
-    path = os.path.join(tmp, name)
-    if not os.path.exists(path):
-        shutil.rmtree(tmp, ignore_errors=True)
+    for _ in range(5):
+        # A checkpoint between the reads restarts the log, and the old main file with the new `-wal` is a
+        # database that never existed: rows missing, no error. Its header (the salts) says it happened.
+        # `-shm` is not copied: SQLite builds it again from the log.
+        before = read_wal(rel, pkg, header=True)
+        main, wal = read_app_file(rel, pkg), read_wal(rel, pkg)
+        if before == wal[:32] == read_wal(rel, pkg, header=True):
+            break
+    else:
+        raise SystemExit(f"{rel} was being written on every one of 5 reads, so no copy of it is whole. "
+                         "Let the app finish what it is doing (a sync?) and ask again.")
+    if main is None:
         raise SystemExit(not_there(rel, pkg))
+    path = os.path.join(tempfile.mkdtemp(prefix="qa_db_"), os.path.basename(rel))
+    for suffix, data in (("", main), ("-wal", wal)):
+        if data or not suffix:
+            with open(path + suffix, "wb") as f:
+                f.write(data)
     return path
 
 
@@ -1520,9 +1664,19 @@ KEY_COLUMNS = ("key", "name", "pref_key", "_key", "setting", "property", "field"
 VALUE_COLUMNS = ("value", "val", "_value", "data", "content")
 
 
-def scrambled_copy(con):
-    """A copy of the database, in memory, with every secret value replaced by a random one — and the
-    tables it could not do that to.
+def is_plain_id(name, declared, rowid):
+    """A whole number that names a row, not a credential: `session_id INTEGER` (workouts, charging sessions —
+    every join on it was refused as a guess at a secret), or any `…_id INTEGER PRIMARY KEY`. A PIN is a
+    number too, and so may be a word the project listed: those stay secret."""
+    words = secret_words(name)
+    return "INT" in declared.upper() and not words & OWN_WORDS and (
+        words <= {"session", "sessionid", "sessid"} or (rowid and re.search(r"_(?:id|ID)$|[a-z]I[Dd]$", name) is not None))
+
+
+def scrambled_copy(con, read):
+    """A copy of the database, in memory, with every secret value in the `read` (table, column) pairs replaced
+    by a stand-in; the columns it could not do that to; the columns that only look secret; and the function
+    that put stand-ins inside JSON.
 
     A query run on both tells which cells DEPEND on a secret: they are the ones that come out
     different. Names cannot tell — `select password p`, a subquery, a CTE or `substr(token, 1, 5)` all
@@ -1531,26 +1685,83 @@ def scrambled_copy(con):
     """
     mem = sqlite3.connect(":memory:")
     con.backup(mem)
+    salt = os.urandom(16)
+    digest = lambda v: hashlib.blake2b(repr(v).encode("utf-8", "replace"), key=salt).digest()      # noqa: E731
+
+    def stand_in(v):
+        # The same type, because text over an INTEGER PRIMARY KEY is an error that left the whole table as it
+        # was (measured); and the same secret gives the same stand-in, so two tables still join on it.
+        if isinstance(v, (int, float)):
+            return int.from_bytes(digest(v)[:7], "big")
+        return digest(v)[:16] if isinstance(v, bytes) else "\u00a7" + digest(v).hex()[:16]
+
+    def other_characters(value):
+        """Every character another one of its kind, and the JSON around them as it was, so the rest of the
+        document still answers: its length, a `like`, the fields that are no secret."""
+        turn = iter(digest(value) * (len(value) // 64 + 1))
+
+        def one(m):
+            c = m.group()
+            if m.group("keep"):
+                return c
+            n = next(turn)
+            return str((int(c) + n % 8) % 9 + 1) if c in "0123456789" else chr(97 + (ord(c) - 97 + 1 + n % 25) % 26)
+        # Kept: a key, a number's sign, point and exponent, true/false/null, an escape. Without them the copy
+        # is no JSON at all, and the query fails.
+        return re.sub(r'(?P<keep>\\*"[^"\\]*\\*"\s*:|(?<=\d)(?:[eE][+-]?|\.)(?=\d)|-(?=\d)|\b(?:true|false|null)\b'
+                      r'|\\+(?:u[0-9a-fA-F]{4}|.))|[^\s"{}\[\],:]', one, value)
+
+    def mask(text):
+        return replace_in_json(text, other_characters)
+
+    @functools.lru_cache(maxsize=1)                         # asked twice for a cell that changes: whether, and to what
+    def mask_or_null(text):
+        masked = mask(text)
+        return None if masked == text else masked
+
     mem.create_function("qa_secret", 1, lambda k: int(looks_secret(str(k or ""))))
+    mem.create_function("qa_stand_in", 1, stand_in)
+    mem.create_function("qa_mask", 1, mask_or_null)
+    mem.execute("pragma ignore_check_constraints = on")
     quoted = lambda name: '"' + name.replace('"', '""') + '"'          # noqa: E731
-    other = "'\u00a7' || hex(randomblob(8))"
-    failed = []
+    unmasked, ids, secrets = set(), set(), set()
     for (name,) in mem.execute("select name from sqlite_master where type = 'trigger'").fetchall():
         mem.execute(f"drop trigger {quoted(name)}")
-    tables = [r[0] for r in mem.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")]
+    # A search index (Room's @Fts4) keeps its text in `<index>_content` and is written through its own name:
+    # written there too, a cell was masked twice, or the write was refused.
+    contents = {r[0].lower() + "_content": r[0].lower() for r in
+                mem.execute("select name from sqlite_master where type = 'table' and sql like 'create virtual %'")}
+    tables = [r[0] for r in mem.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")
+              if r[0].lower() not in contents]
+    of_contents = {contents[t] for t, _ in read if t in contents}
     for table in tables:
-        try:
-            cols = [r[1] for r in mem.execute(f"pragma table_info({quoted(table)})")]
-            for c in (c for c in cols if looks_secret(c)):
-                mem.execute(f"update {quoted(table)} set {quoted(c)} = {other} "
-                            f"where {quoted(c)} is not null and {quoted(c)} != ''")
-            key = next((c for c in cols if c.lower() in KEY_COLUMNS), None)
-            for v in (c for c in cols if key and c.lower() in VALUE_COLUMNS):
-                mem.execute(f"update {quoted(table)} set {quoted(v)} = {other} "
-                            f"where qa_secret({quoted(key)}) and {quoted(v)} is not null and {quoted(v)} != ''")
-        except sqlite3.Error:
-            failed.append(table)
-    return mem, failed
+        cols = mem.execute(f"pragma table_info({quoted(table)})").fetchall()
+        only_key = sum(1 for c in cols if c[5]) == 1
+        key = next((c[1] for c in cols if c[1].lower() in KEY_COLUMNS), None)
+        wanted, stored = {c for t, c in read if t == table.lower()}, {c[1].lower() for c in cols}
+        if wanted - stored - {"rowid"} or table.lower() in of_contents:
+            wanted = stored                                  # a generated column: made from the others
+        for _, name, declared, _, _, pk in cols:
+            if name.lower() not in wanted:
+                continue
+            c, secret = quoted(name), looks_secret(name)
+            if secret and is_plain_id(name, declared, pk and only_key):
+                ids.add(name.lower())
+                continue
+            # `length`, not `!= ''`: comparing asks for the column's collation, and Android's own (LOCALIZED)
+            # does not exist here. With an index on it nothing can be written, and the column is `unmasked`.
+            changes = [(c, "length(%s) > 0" % c, "qa_stand_in")] if secret else [(c, f"typeof({c}) = 'text' and qa_mask({c}) is not null", "qa_mask")]
+            if key and name.lower() in VALUE_COLUMNS and not secret:
+                changes.insert(0, (c, f"qa_secret({quoted(key)}) and length({c}) > 0", "qa_stand_in"))
+            if secret:
+                secrets.add(name.lower())
+            for column, where, how in changes:
+                try:
+                    mem.execute(f"update {quoted(table)} set {column} = {how}({column}) where {where}")
+                except sqlite3.Error:
+                    if mem.execute(f"select 1 from {quoted(table)} where {where} limit 1").fetchone():
+                        unmasked.add(name.lower())           # a real secret is left; a plain title is not one
+    return mem, unmasked, ids - secrets, mask
 
 
 def query(path, sql):
@@ -1559,35 +1770,53 @@ def query(path, sql):
     Read-only, and it says so: an `update`/`delete` used to run against the **temp copy** pulled from
     the device and print nothing, so it looked like a write that worked and changed nothing (audit).
     """
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    words = re.sub(r"--[^\n]*|/\*.*?\*/|;", " ", sql, flags=re.S).split()
+    if not words:
+        raise SystemExit(f"no SQL to run: {sql!r}. An unset shell variable? `ui.py db <alias> \"select …\"`")
+    # Quoted: Firestore's `firestore.%5BDEFAULT%5D…` was decoded into another name and never opened.
+    con = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True)
+    read = set()
+
+    def note(action, table, column, *_):
+        if action == sqlite3.SQLITE_READ and column:
+            read.add((table.lower(), column.lower()))
+        return sqlite3.SQLITE_OK
+
     try:
+        con.set_authorizer(note)
         cur = con.execute(sql)
         if cur.description is None:
-            raise SystemExit(f"`db` only reads: {sql.split()[0].lower()!r} would change the copy pulled from "
+            raise SystemExit(f"`db` only reads: {words[0].lower()!r} would change the copy pulled from "
                              "the device, not the app's store. Drive the app to change its data (R10).")
         cols = [d[0] for d in cur.description]
         rows = cur.fetchall()
-        mem, unscrambled = scrambled_copy(con)
+        mem, unmasked, ids, mask = scrambled_copy(con, frozenset(read))
         try:
             other = mem.execute(sql).fetchall()
         finally:
             mem.close()
-    except sqlite3.Error as e:
+    except (sqlite3.Error, sqlite3.Warning) as e:      # two statements are a Warning until Python 3.11
         # A typo'd column used to end in a Python traceback; the database's own words are the answer.
         raise SystemExit(f"SQL error: {e} — in: {sql}")
     finally:
         con.close()
-    if unscrambled and any(looks_secret(t) for t in re.findall(r"[A-Za-z_]\w*", sql)) and " as " in sql.lower():
-        # Where the copy could not be made, names are all there is to go by — the old rule stands.
-        raise SystemExit(f"a secret-looking column behind an alias or an expression can't be hidden in "
-                         f"{', '.join(unscrambled)} — select it by its own name (R11)")
+    for name in sorted(unmasked):
+        # The copy still holds the real value here, so a cell that depends on it cannot be told: only the
+        # column itself, under its own name and named nowhere else, is known to come out hidden.
+        named = len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", sql, re.I))
+        out = [c.lower() for c in cols]
+        if name not in out or named > out.count(name) or (name in VALUE_COLUMNS and not set(out) & set(KEY_COLUMNS)):
+            raise SystemExit(f"the secret in {name!r} can't be hidden behind an alias, an expression or a condition in "
+                             "this table — select it by its own name, and a settings value beside its key (R11)")
     if len(other) != len(rows):
         # Which rows come back depends on a secret's VALUE: the answer itself says what the value is.
         raise SystemExit("this query chooses its rows by the value of a secret (the same query over other "
                          "secret values returns a different number of rows), so its result would say what "
-                         "the value is. Ask whether it is set — `is not null`, `!= ''` — not what it is (R11).")
-    depends = [[a != b for a, b in zip(r, o)] for r, o in zip(rows, other)]
-    secret = [looks_secret(c) for c in cols]
+                         "the value is. Ask whether it is set — `is not null`, `!= ''` — not what it is (R11). "
+                         "If that column is an ordinary id kept as text, read each table on its own.")
+    # A JSON cell that differs only in the secrets inside it is not hidden whole: they are, when it prints.
+    depends = [[a != b and not (isinstance(a, str) and mask(a) == b) for a, b in zip(r, o)] for r, o in zip(rows, other)]
+    secret = [looks_secret(c) and c.lower() not in ids for c in cols]
     # A settings table is `(key, value)`: no column name is secret, and the secret sits in the value
     # of the row whose key says so — `password | hunter2` printed in full (measured).
     key_col = next((i for i, c in enumerate(cols) if c.lower() in KEY_COLUMNS), None)
@@ -1608,7 +1837,9 @@ def query(path, sql):
             for i in val_cols:
                 row_secret[i] = True
         print(" | ".join(
-            "" if v is None or v == "" else HIDDEN if hide else hide_secrets_in_text(str(v))
+            "" if v is None or v == "" else HIDDEN if hide
+            # `file` refuses binary because it can hold a session; WorkManager's `input` does (audit).
+            else f"<blob, {len(v)} bytes>" if isinstance(v, bytes) else hide_secrets_in_text(str(v))
             for v, hide in zip(r, row_secret)
         ))
     return rows
@@ -1633,6 +1864,8 @@ def app_file(alias, pkg, out=None):
     data = read_app_file(rel, pkg)
     if data is None:
         raise SystemExit(not_there(rel, pkg))
+    if not data:
+        print(f"({rel} is there, and it is empty: 0 bytes)", file=sys.stderr)
     if out:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         with open(out, "wb") as f:
@@ -1654,8 +1887,9 @@ def app_file(alias, pkg, out=None):
         )
     # SharedPreferences writes a stored JSON object with its quotes escaped as `&quot;`, so the
     # session inside an innocent key (`user`, `profile`) matched no rule and printed whole
-    # (measured). The entities are expanded before hiding, and the file is printed that way.
-    print(hide_secrets_in_text(html.unescape(text)))
+    # (measured). The entities are expanded before hiding, and the file is printed that way. The values
+    # that are XML of their own go first: expanded, `ab&lt;cd` ends at its `<` and the rest printed.
+    print(hide_secrets_in_text(html.unescape(hide_xml(text))))
 
 
 def mentions_app(line, pkg):
@@ -1774,12 +2008,32 @@ def device_key(serial):
     return f"serial-{serial}"
 
 
+def aliases_of(serial, devices):
+    """Which of these `devices` the serial is. An `avd:` entry is only looked up when it can be the one: an
+    emulator nobody can tell apart stopped every command on a phone named by its serial (measured on the stub)."""
+    name = device_key(serial)
+    if name.startswith("avd-"):
+        return {k for k, v in devices.items() if v in (serial, "avd:" + name[4:])}
+    found = {k for k, v in devices.items() if v == serial}
+    if found or not serial.startswith("emulator-"):
+        return found
+    return {k for k, v in devices.items() if v.startswith("avd:") and resolve_device(v) == serial}
+
+
 def read_lock(key):
     try:
         with open(os.path.join(LOCK_DIR, key + ".json")) as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return None
+
+
+def in_use(key, whose=""):
+    """` · in use by …` when a campaign's claim on this lock is live, for `avds`."""
+    lock = read_lock(key)
+    if not lock or time.time() - lock.get("at", 0) >= LOCK_STALE_S:
+        return ""
+    return f" · {whose}in use by {os.path.basename(lock['project'])}, last command {int((time.time() - lock['at']) // 60)} min ago"
 
 
 def claim_device(serial):
@@ -1789,29 +2043,48 @@ def claim_device(serial):
     "running", never "in use": a campaign had to read the process list by hand to know whether the
     other one was driving the shared AVD (measured). `ui.py release` frees it when a campaign stops.
     """
-    key = device_key(serial)
-    lock = read_lock(key)
-    mine = project_name()
-    if lock and lock.get("project") != mine and time.time() - lock.get("at", 0) < LOCK_STALE_S:
-        ago = int((time.time() - lock["at"]) // 60)
-        raise SystemExit(
-            f"{key[4:] if key.startswith('avd-') else serial} is in use by another campaign: {lock['project']} "
-            f"(last command {ago} min ago). Two campaigns can't drive one device at once — wait for it to stop "
-            "(it runs `ui.py release`), or, if that campaign is really over, `ui.py release --force`."
-        )
+    key, mine = device_key(serial), project_name()
     os.makedirs(LOCK_DIR, exist_ok=True)
-    with open(os.path.join(LOCK_DIR, key + ".json"), "w") as fh:
-        json.dump({"project": mine, "at": time.time()}, fh)
+    path = os.path.join(LOCK_DIR, key + ".json")
+    with open(os.path.join(LOCK_DIR, ".guard"), "w") as guard:
+        # Reading and stamping are one step: two campaigns started together both read "free" and both drove
+        # the device (7 of 20 starts, measured).
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        lock = read_lock(key)
+        if lock and lock.get("project") != mine and time.time() - lock.get("at", 0) < LOCK_STALE_S:
+            ago = int((time.time() - lock["at"]) // 60)
+            alias = next((k for k, v in DEVICES.items() if v in (serial, "avd:" + key[4:])), None)
+            raise SystemExit(
+                f"{key[4:] if key.startswith('avd-') else serial} is in use by another campaign: {lock['project']} "
+                f"(last command {ago} min ago). Two campaigns can't drive one device at once — wait for it to stop "
+                "(it runs `ui.py release`), or, if that campaign is really over, "
+                f"`ui.py {f'--device {alias}' if alias else f'--serial {serial}'} release --force`."
+            )
+        with open(path + ".new", "w") as fh:
+            json.dump({"project": mine, "at": time.time(), "serial": serial}, fh)
+        os.replace(path + ".new", path)                      # never half-written for `avds` or `release`
 
 
-def release_locks(force=False):
-    """Free this project's claims without needing a device.
+def release_locks(force=False, device=None):
+    """Free this project's claims without needing a device — all of them, or those on `device` (a value of
+    `devices`): `--device phone release --force` freed every campaign's, on every device (audit).
 
     Keyed by the lock's `project`, not by a serial: the emulator is usually gone by the time a
     campaign stops, and `release` then refused with "no device reachable" (audit). `--force` frees
     the locks of other projects too — only when that campaign is really over.
     """
-    mine, freed = project_name(), []
+    mine, freed, only, off = project_name(), [], None, None
+    if device:
+        try:
+            serial = resolve_device(device)
+        except SystemExit:                                   # running, but which serial it has is unknown
+            serial = None
+        only = {f"avd-{device[4:]}"} if device.startswith("avd:") else {device_key(device)}
+        only |= {f"serial-{serial}"} if serial else set()
+        # An emulator that is off is claimed under its name, and only the claim still says which serial it had.
+        # One that is running under its name has another serial now.
+        off = device if f"serial-{device}" == device_key(device) else None
+        running = running_avds()
     for name in sorted(os.listdir(LOCK_DIR)) if os.path.isdir(LOCK_DIR) else []:
         if not name.endswith(".json"):
             continue
@@ -1821,25 +2094,17 @@ def release_locks(force=False):
                 lock = json.load(fh)
         except (OSError, ValueError):
             lock = {}
+        if only is not None and name[:-5] not in only and (
+                off is None or lock.get("serial") != off or name[4:-5] in running):
+            continue
         owner = lock.get("project", "?")
         if owner != mine and not force:
             print(f"{name[:-5]}: claimed by {owner}, left alone — `release --force` only if that campaign is over")
             continue
         os.remove(path)
         freed.append(f"{name[:-5]} (was {owner})")
-    print("released: " + ", ".join(freed) if freed else "nothing to release: this project holds no claim")
-
-
-def release_device(serial, force=False):
-    key = device_key(serial)
-    lock = read_lock(key)
-    if not lock:
-        print("not claimed by anyone")
-        return
-    if lock.get("project") != project_name() and not force:
-        raise SystemExit(f"claimed by {lock['project']}, not by this project — `release --force` only if that campaign is over")
-    os.remove(os.path.join(LOCK_DIR, key + ".json"))
-    print(f"released (was {lock['project']})")
+    print("released: " + ", ".join(freed) if freed else
+          f"nothing to release: this project holds no claim{' on ' + ' / '.join(sorted(only)) if only else ''}")
 
 
 def avds():
@@ -1865,9 +2130,12 @@ def avds():
         api = re.search(r"android-([\d.]+)", cfg.get("image.sysdir.1", ""))
         size = f"{cfg.get('hw.lcd.width', '?')}×{cfg.get('hw.lcd.height', '?')}"
         state = running.get(name, "not running")
-        lock = read_lock(f"avd-{name}") if name in running else None
-        if lock and time.time() - lock.get("at", 0) < LOCK_STALE_S:
-            state += f" · in use by {os.path.basename(lock['project'])}, last command {int((time.time() - lock['at']) // 60)} min ago"
+        if name in running:
+            state += in_use(f"avd-{name}")
+            if running[name].startswith("running"):
+                # Its claim is under a serial nobody can tie to a name: say who has the ones that may be it.
+                state += "".join(in_use(f[:-5], f[7:-5] + " ") for f in sorted(os.listdir(LOCK_DIR) if os.path.isdir(LOCK_DIR) else [])
+                                 if re.fullmatch(r"serial-emulator-\d+\.json", f) and f[7:-5] not in running.values())
         print(f"{name:<40} API {api.group(1) if api else '?':<6} {size:<11} {state}")
 
 
@@ -1917,8 +2185,8 @@ def main():
     sub.add_parser("avds", help="every AVD, its Android version and size, which are running and which are in use; touches no device")
     s = sub.add_parser("serial", help="the adb serial a `devices` alias means right now — for project-side scripts")
     s.add_argument("alias")
-    s = sub.add_parser("release", help="free the device for another campaign (run it when this one stops)")
-    s.add_argument("--force", action="store_true", help="free a device another campaign left claimed")
+    s = sub.add_parser("release", help="free this campaign's devices, or the one --device names (run it when the campaign stops)")
+    s.add_argument("--force", action="store_true", help="free what other campaigns left claimed too — with --device, that device only")
     s = sub.add_parser("claim", help="refuse if another campaign is driving the device, else stamp it (net.sh uses this)")
     s.add_argument("--changes-device", action="store_true", help="the caller is about to change device-wide settings")
     s = sub.add_parser("installed", help="version and install time; with --apk, exit 1 unless the installed app IS that file")
@@ -1968,9 +2236,19 @@ def main():
         )
     if CONFIG_PATH and not DEVICES and a.cmd not in ("avds", "serial", "release"):
         print(f"note: no `devices` allow-list in {CONFIG_PATH}: driving whatever adb picks", file=sys.stderr)
+    for name in sorted(MANAGED - set(DEVICES) - set(DEVICES.values())) if DEVICES else []:
+        if not name.startswith("emulator-"):
+            print(f"note: {name!r} in `managedDevices` is neither an alias nor a serial in `devices`, so it protects "
+                  f"nothing. Aliases: {', '.join(sorted(DEVICES))}", file=sys.stderr)
     if a.device:
         if a.device not in DEVICES:
             raise SystemExit(f"unknown device alias {a.device!r}; `devices` in qa.config.json has: {', '.join(sorted(DEVICES)) or 'nothing'}")
+    if a.cmd == "release":
+        # No device needed: a campaign that has already shut its emulator down still has to free the
+        # claim, and `release` used to refuse with "no device reachable" (audit).
+        release_locks(a.force, a.serial or DEVICES.get(a.device))
+        return
+    if a.device:
         serial = resolve_device(DEVICES[a.device])
         if serial is None:
             raise SystemExit(
@@ -1993,19 +2271,11 @@ def main():
             raise SystemExit(f"device {a.alias!r} is {DEVICES[a.alias]}, which is not running")
         print(serial)
         return
-    global CLAIM
-    CLAIM = a.cmd != "release"
-    if a.cmd == "release":
-        # No device needed: a campaign that has already shut its emulator down still has to free the
-        # claim, and `release` used to refuse with "no device reachable" (audit).
-        release_locks(a.force)
-        return
     require_device()
     changes = a.cmd in DEVICE_CHANGING or (a.cmd == "claim" and a.changes_device)
     if changes and MANAGED and not (a.allow_device_change or os.environ.get("QA_ALLOW_DEVICE_CHANGE")):
         serial = os.environ.get("ANDROID_SERIAL") or subprocess.run([ADB, "get-serialno"], capture_output=True, text=True).stdout.strip()
-        names = {serial} | {k for k, v in DEVICES.items() if resolve_device(v) == serial}
-        if names & MANAGED:
+        if serial in MANAGED or aliases_of(serial, {k: v for k, v in DEVICES.items() if {k, v} & MANAGED}):
             raise SystemExit(
                 f"refusing: {serial} is in managedDevices — not the campaign's to alter, and this "
                 f"{'changes device-wide settings' if a.cmd != 'clear-crashes' else 'clears the device log buffers'}. "
@@ -2013,6 +2283,9 @@ def main():
             )
     if a.cmd == "claim":
         return
+    if (a.cmd in INPUT_CMDS and not a.any_app) or a.cmd == "launch" or (a.cmd == "crashes" and not a.all):
+        # `dump` refused a prefix that is two apps; these decide whose screen or crash it is without a tree.
+        require_one_app()
     if a.cmd in INPUT_CMDS and not a.any_app:
         require_app_in_front(a.pkg)
     if a.cmd in ("launch", "installed", "stop", "kill", "open", "db", "files", "file", "crashes", "log") and not a.pkg:
