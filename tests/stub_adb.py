@@ -174,8 +174,6 @@ if cmd == "dumpsys window":
     out(f"  mCurrentRotation=ROTATION_{90 * int(state().get('rotation', env('STUB_ROTATION', '0')))}")
 if cmd.startswith("wm user-rotation lock") and env("STUB_ROTATION_STUCK") != "1":
     remember(rotation=int(cmd.split()[-1]))
-if cmd.startswith("wm user-rotation free") and env("STUB_SETTINGS_STUCK") != "1":
-    remember(**{"system accelerometer_rotation": "1"})
 if cmd.startswith("settings "):
     verb, key = args[2], " ".join(args[3:5])
     if verb == "get":

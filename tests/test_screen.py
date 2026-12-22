@@ -190,10 +190,21 @@ class InsideOneItem(Screen):
     def test_a_control_only_other_items_have_is_absent_from_this_one(self):
         # The refusal to tap it failed the assert too, so the answer depended on the OTHER rows.
         for name, build in LISTS.items():
-            r = self.ui(build(rows()), "assert", "desc=Delete", *IN, "--absent")
-            self.assertEqual(0, r.returncode, name + "\n" + r.stdout + r.stderr)
-            r = self.ui(build(rows(deletes2=True)), "assert", "desc=Delete", *IN, "--absent")
-            self.assertEqual(1, r.returncode, name + ": it has one\n" + r.stdout + r.stderr)
+            for rid in (PKG + ":id/title",) + (("",) if name == "a RecyclerView" else ()):
+                r = self.ui(build(rows(rid=rid)), "assert", "desc=Delete", *IN, "--absent")
+                self.assertEqual(0, r.returncode, name + "\n" + r.stdout + r.stderr)
+                r = self.ui(build(rows(deletes2=True, rid=rid)), "assert", "desc=Delete", *IN, "--absent")
+                self.assertEqual(1, r.returncode, name + ": it has one\n" + r.stdout + r.stderr)
+
+    def test_two_rows_that_only_look_alike_cannot_prove_a_control_absent(self):
+        # One card in two rows is the same tree as two items when nothing scrolls and nothing has an id: the
+        # Delete on screen may be QA_Item2's own.
+        card = (n("LinearLayout", (0, 200, 1080, 300), text("QA_Item2", (40, 220, 500, 280)))
+                + n("LinearLayout", (0, 300, 1080, 440), text("3 notes", (40, 320, 500, 380)), delete(300, 440)))
+        for name in ("a plain container", "a ScrollView"):
+            r = self.ui(LISTS[name](card), "assert", "desc=Delete", *IN, "--absent")
+            self.assertNotIn("ok:", r.stdout, name)
+            self.refuses(r, "is not inside the same item as")
 
     def test_a_flat_list_cannot_prove_a_control_absent(self):
         # No node holds the item, so nothing says whose Delete it is — and here QA_Item2 HAS one.
@@ -459,6 +470,9 @@ class AnAppThatIsNotThere(Screen):
     def test_a_timeout_of_zero_looks_once(self):
         home = screen(text("Home", (0, 100, 900, 200)))
         self.passes(self.ui(home, "wait", "text=Home", "--timeout", "0"))
+
+    def test_a_timeout_of_zero_is_not_a_traceback(self):
+        home = screen(text("Home", (0, 100, 900, 200)))
         r = self.ui(home, "wait", "text=Home", "--gone", "--timeout", "0")
         self.assertNotIn("Traceback", r.stderr)
         self.refuses(r, "TIMEOUT")
@@ -506,6 +520,16 @@ class NothingWasRead(Screen):
 
 class GivingTheDeviceBack(Screen):
     """What a campaign turned on the device goes back to what it was, and "changed" is what was read after."""
+
+    # Not `emulator-5554`: what was there is kept per AVD, the AVD is read from this computer's process list,
+    # and the fake emulator of another test took that serial half way through one of these (seen).
+    SERIAL = "QA0STUB0PHONE"
+
+    def write_config(self, **over):
+        super().write_config(**dict({"devices": {"phone": self.SERIAL}}, **over))
+
+    def env(self, **over):
+        return super().env(**dict({"STUB_SERIAL": self.SERIAL}, **over))
 
     def settings(self, key, **over):
         """What the stub device holds now, asked the way anybody would."""

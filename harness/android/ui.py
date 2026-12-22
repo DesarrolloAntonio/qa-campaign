@@ -714,8 +714,9 @@ def find_in(sel, within=None, nodes=None):
     a_list = scope.scrollable or any(p.scrollable for p in ancestors(anchors[0]) if scope in ancestors(p))
     if a_list or elsewhere or (others and anchors[0].rid):
         # Only a match inside an item of its own is proven to be another item's: in a flat list the
-        # nearest Delete may well be the anchor's.
-        raise (OtherItems if len(elsewhere) == len(inside) else SystemExit)(
+        # nearest Delete may well be the anchor's, and two rows that merely look alike may be one card.
+        proven = len(elsewhere) == len(inside) and (a_list or anchors[0].rid)
+        raise (OtherItems if proven else SystemExit)(
             f"{sel!r} is not inside the same item as {within!r}: the nearest one belongs to the list around it, "
             "so it would be another item's. Refusing."
         )
