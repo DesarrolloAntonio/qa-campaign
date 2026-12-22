@@ -154,6 +154,10 @@ class FakeServer(Case):
             "form with no type": (None, "login=ana&user%5Bpassword%5D=hunter2&page=77"),
             "multipart": (multi, part % ("login", "ana") + part % ("user[password]", "hunter2\r\nhunter2")
                           + part % ("page", "77") + part % ("token", "hunter2") + "--XX--\r\n"),
+            "Rails JSON, the password first": ("application/json", '{"user":{"password":"hunter2","login":"ana"},"page":77}'),
+            "GraphQL variables": ("application/json", json.dumps(
+                {"query": "mutation($password:String!){login(password:$password){id}}",
+                 "variables": {"password": "hunter2", "login": "ana"}, "page": 77})),
             "GraphQL in JSON": ("application/json", json.dumps(
                 {"query": 'mutation{login(user:"ana", password:"hunter2"){id}}', "page": 77})),
             "GraphQL, a quote inside": ("application/json", json.dumps(
