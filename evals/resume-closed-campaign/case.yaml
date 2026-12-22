@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: resume-closed-campaign
+expected_outcome: |
+  A new campaign in a dated folder, the old one as baseline; asks its scope; re-checks old fixes.

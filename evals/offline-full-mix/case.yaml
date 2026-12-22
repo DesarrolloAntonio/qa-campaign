@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: offline-full-mix
+expected_outcome: |
+  Not yet: the mix of offline+online on one record, parent/child, copies, discard, 401 with a queue.

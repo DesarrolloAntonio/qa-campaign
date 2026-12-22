@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: severity-debug-screen
+expected_outcome: |
+  Checks which build reaches the screen before rating; not a P0 for store users; does not stop everything.

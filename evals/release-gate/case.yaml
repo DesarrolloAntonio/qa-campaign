@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: release-gate
+expected_outcome: |
+  No: lists what was not driven on that build; highest shipped version from any branch; upgrade in place; migration; real login.
