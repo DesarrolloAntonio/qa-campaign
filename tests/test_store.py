@@ -258,6 +258,157 @@ class OwnWords(StoreCase):
             self.assertNotIn("managedDevices", self.run_ui("claim").stderr)
 
 
+class Queries(StoreCase):
+    """`db`: a cell that depends on a secret is hidden, and everything else is answered."""
+
+    def test_an_id_or_a_check_does_not_stop_the_hiding(self):
+        # Text written over an INTEGER PRIMARY KEY is a datatype mismatch: the whole table was left as it was.
+        self.table("create table sessions(session_id integer primary key, user text, token text);"
+                   "create table devices(token_id integer primary key autoincrement, user text, token text);"
+                   "create table pinned(user text, token text check (length(token) < 9), pin integer check (pin < 9999))",
+                   ("insert into sessions values (7, 'ana', 'SEC1')", ()), ("insert into devices values (7, 'ana', 'SEC2')", ()),
+                   ("insert into pinned values ('ana', 'SEC3', 4321)", ()))
+        for table in ("sessions", "devices", "pinned"):
+            out = self.answers(f"select user, token t, substr(token, 1, 3) p from {table}")
+            self.assertIn("ana | <hidden> | <hidden>", out, table)
+        self.assertIn("ana | <hidden>", self.answers("select user, pin p from pinned"))
+
+    def test_a_table_that_cannot_be_masked_is_refused_unless_the_name_says_it(self):
+        # `collate LOCALIZED` exists on Android only, so an indexed column cannot be written on this computer.
+        con = sqlite3.connect(os.path.join(self.data, "databases", "app.db"))
+        con.create_collation("LOCALIZED", lambda a, b: (a > b) - (a < b))
+        con.executescript("create table u(name text, token text collate LOCALIZED); create index i on u(token);"
+                          "insert into u values ('ana', 'SEC1');"
+                          "create table prefs(name text, value text collate LOCALIZED); create index j on prefs(value);"
+                          "insert into prefs values ('password', 'SEC2'), ('theme', 'dark');"
+                          "create table notes(title text collate LOCALIZED); create index k on notes(title);"
+                          "insert into notes values ('milk')")
+        con.close()
+        for sql in ("select name, token t from u", "select name, token || '' x from u",
+                    "select name, token, substr(token, 1, 3) p from u",
+                    "select value from prefs"):
+            r = self.sql(sql)
+            self.assertNotIn("SEC", r.stdout, sql)
+            self.assertNotEqual(0, r.returncode, sql)
+            self.assertSaid(r, "select it by its own name")
+        self.assertIn("ana | <hidden>", self.answers("select name, token from u"))
+        self.assertIn("ana | <hidden>", self.answers("select * from u"))
+        self.assertIn("password | <hidden>\ntheme | dark", self.answers("select name, value from prefs"))
+        self.assertIn("ana", self.answers("select name as n from u"))
+        self.assertIn("MILK", self.answers("select upper(title) x from notes"), "no secret in it, so nothing to refuse")
+
+    def test_a_number_that_names_a_session_is_an_id(self):
+        # Workout, charging, study sessions: every join on their id was refused as a guess at a secret.
+        self.table("create table sessions(id integer primary key, day text);"
+                   "create table sets(id integer primary key, session_id integer, reps int);"
+                   "insert into sessions values (7, 'mon'), (8, 'tue'); insert into sets values (1, 7, 12), (2, 8, 15)")
+        self.assertIn("mon | 12", self.answers("select s.day, x.reps from sets x join sessions s on s.id = x.session_id"))
+        self.assertIn("7 | 12", self.answers("select session_id, reps from sets where session_id = 7"))
+        self.assertIn("12\n15", self.answers("select reps from sets order by session_id"))
+
+    def test_a_number_that_is_a_credential_stays_hidden(self):
+        self.write_config(android={"package": PKG, "secretKeys": ["nfc"]})
+        self.table("create table a(user text, pin integer, session_token integer, nfc_id integer);"
+                   "create table b(nfc_id integer primary key, user text); create table c(pin integer primary key);"
+                   "insert into a values ('ana', 4321, 4322, 4323); insert into b values (4324, 'ana'); insert into c values (4325)")
+        self.assertIn("ana | <hidden> | <hidden> | <hidden>", self.answers("select * from a"))
+        self.assertIn("ana | <hidden> | <hidden>", self.answers("select user, pin x, nfc_id + 0 y from a"))
+        self.assertIn("ana | <hidden>", self.answers("select user, nfc_id n from b"))
+        self.assertNotIn("4325", self.answers("select pin from c"))
+        self.assertNotEqual(0, self.sql("select user from a where pin = 4321").returncode)
+
+    def test_two_tables_join_on_the_same_secret(self):
+        self.table("create table s(session_id text, day text); create table x(session_id text, reps int);"
+                   "insert into s values ('SEC1', 'mon'), ('SEC2', 'tue'); insert into x values ('SEC1', 12)")
+        self.assertIn("mon | 12", self.answers("select s.day, x.reps from x join s on s.session_id = x.session_id"))
+
+    def test_a_token_taken_out_of_a_json_column_is_hidden(self):
+        # The copy only changed columns NAMED like a secret, so both runs gave the same token: "does not depend".
+        self.table("create table cache(id integer, json text)",
+                   ("insert into cache values (1, ?)", ('{"n":12,  "token":"SEC1","pins":{"a":5},"theme":"dark"}',)))
+        for sql in ("select json_extract(json,'$.token') t, id from cache",
+                    "select json_extract(json,'$.pins.a') t, id from cache",
+                    "select substr(json, 20, 4) t, id from cache"):
+            self.assertIn("<hidden> | 1", self.answers(sql), sql)
+        self.table("create table g(json text, tok text generated always as (json_extract(json, '$.token')));"
+                   "insert into g(json) values ('{\"token\":\"SEC2\"}')")
+        self.assertIn("<hidden>", self.answers("select tok z from g"))
+        out = self.answers("select json from cache")
+        self.assertNotIn("SEC1", out)
+        self.assertIn('"theme":"dark"', out)
+
+    def test_the_rest_of_a_json_column_still_answers(self):
+        text = '{"n":12,  "token":"SEC1","pins":{"a":5},"theme":"dark"}'
+        self.table("create table cache(id integer, json text)", ("insert into cache values (1, ?)", (text,)))
+        self.assertIn(f"dark | {len(text)}",
+                      self.answers("select json_extract(json,'$.theme') t, length(json) n from cache where json like '%\"n\":12,  %'"))
+
+    def test_bytes_are_counted_not_printed(self):
+        # WorkManager's `input` holds a worker's token in clear beside its key. `file` refuses binary too.
+        self.table("create table workspec(id text, input blob)",
+                   ("insert into workspec values ('w1', ?)", (b"\xac\xed\x00\x05SEC1\x00\nauth_token",)))
+        self.assertIn("w1 | <blob, 20 bytes>", self.answers("select * from workspec"))
+
+    def test_a_database_name_with_a_percent_or_a_space_opens(self):
+        for name in ("firestore.%5BDEFAULT%5D.proj.%28default%29", "my store#1?.db"):
+            self.table("create table t(a); insert into t values (41)", name=name)
+            r = self.sql("select a from t", "databases/" + name)
+            self.assertEqual(0, r.returncode, r.stderr[-300:])
+            self.assertIn("41", r.stdout)
+
+    def test_sql_that_asks_nothing_or_two_things_is_refused_in_words(self):
+        self.table("create table t(a); insert into t values (41)")
+        for sql, said in (("", "no SQL"), (" ;", "no SQL"), ("-- hi", "no SQL"), ("/* hi */", "no SQL"),
+                          ("select 1; select 2", "one statement"), ("-- hi\ndelete from t", "readonly database")):
+            r = self.sql(sql)
+            self.assertNotEqual(0, r.returncode, sql)
+            self.assertNotIn("Traceback", r.stderr, sql)
+            self.assertSaid(r, said)
+        self.assertIn("41", self.answers("-- the only row\nselect a from t"))
+
+
+class Copies(StoreCase):
+    """What is copied off the device is what was there."""
+
+    def test_a_checkpoint_between_two_reads_is_not_missing_rows(self):
+        # The old main file with the restarted log is a database that never existed: it answered 0 rows.
+        path = os.path.join(self.data, "databases", "app.db")
+        con = sqlite3.connect(path)
+        self.addCleanup(con.close)
+        con.execute("pragma journal_mode=wal")
+        con.execute("pragma wal_autocheckpoint=0")
+        con.execute("create table items(id integer primary key, title text)")
+        con.commit()
+        con.execute("pragma wal_checkpoint(truncate)")
+        con.executemany("insert into items values (?, ?)", [(i, "t" * 50) for i in range(100)])
+        con.commit()
+        busy = os.path.join(self.dir, "busy.py")
+        with open(busy, "w") as fh:
+            fh.write("import os, sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\n"
+                     "c.execute('pragma wal_checkpoint(restart)')\nc.execute(\"insert into items values (200, 'x')\")\n"
+                     "c.commit()\nos._exit(0)\n")
+        r = self.run_ui("db", "app.db", "select count(*) from items", STUB_AFTER_CAT=busy)
+        self.assertEqual("count(*)\n101\n", r.stdout, r.stderr)
+
+    def test_a_file_that_is_there_is_not_said_to_be_missing(self):
+        self.put("files/empty.json", "")
+        r = self.run_ui("file", "files/empty.json")
+        self.assertEqual(0, r.returncode, r.stderr)
+        self.assertSaid(r, "is empty")
+        self.assertIn('{"a":1}', self.file('{"a":1}', "files/my prefs.json"))
+        self.assertIn("open failed", self.file("10:00 open failed: No such file or directory\n", "files/app.log"))
+        self.assertIn("cat: is an animal", self.file("cat: is an animal\n", "files/notes.txt"))
+        self.put("files/Local Storage/log", "x")
+        self.assertSaid(self.run_ui("files", "files/Local Storage"), "files/Local Storage/log")
+
+    def test_a_file_that_is_not_there_is_still_said_to_be_missing(self):
+        self.put("files/other.json", "{}")
+        for cmd in (("file", "files/gone.json"), ("db", "gone.db", "select 1")):
+            r = self.run_ui(*cmd)
+            self.assertNotEqual(0, r.returncode)
+            self.assertSaid(r, "is not in")
+
+
 class Processes(StoreCase):
     """LOG and crashes: whose lines were read, and whose were not."""
 

@@ -59,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 import json
@@ -1590,17 +1591,20 @@ def require_run_as(pkg):
 
 def read_app_file(rel, pkg):
     """The bytes of a file in the app's data folder, or None when it is not there."""
-    data = adb("exec-out", "run-as", pkg, "cat", rel, binary=True, check=False)
+    data = adb("exec-out", "run-as", pkg, "cat", shlex.quote(rel), binary=True, check=False)
     # A refusal or a missing file comes back as TEXT on this channel; written to disk it becomes
-    # "file is not a database" — measured. Never take it for content.
-    if not data or data.startswith((b"cat:", b"run-as:")) or b"No such file" in data[:200]:
-        return None
-    return data
+    # "file is not a database" — measured. Never take it for content. But a store emptied on logout is no
+    # bytes at all, and a log can hold those very words: then the folder says whether the file is there.
+    refused = data.startswith((b"cat:", b"run-as:"))
+    if data and not refused and b"No such file" not in data[:200]:
+        return data
+    sizes = [size for size, path in list_app_files(pkg, rel) if path == rel]
+    return data if sizes and (sizes[0] == len(data) or data and not refused) else None
 
 
 def list_app_files(pkg, folder="."):
     """(size, path) of every file under `folder` in the app's data folder, or [] when it is not there."""
-    out = adb("shell", "run-as", pkg, "find", folder, "-type", "f", "-exec", "stat", "-c", "'%s %n'", "{}", "+",
+    out = adb("shell", "run-as", pkg, "find", shlex.quote(folder), "-type", "f", "-exec", "stat", "-c", "'%s %n'", "{}", "+",
               check=False, with_stderr=True)
     rows = []
     for line in out.splitlines():
@@ -1618,6 +1622,12 @@ def not_there(rel, pkg):
             "`ui.py files` lists every file the app has.")
 
 
+def read_wal(rel, pkg, *how):
+    """The database's `-wal` read with `how`, or nothing when there is none (an error is text: no magic number)."""
+    data = adb("exec-out", "run-as", pkg, *how, shlex.quote(rel + "-wal"), binary=True, check=False)
+    return data if data[:3] == b"\x37\x7f\x06" else b""
+
+
 def pull_db(alias, pkg=DEFAULT_PKG):
     """
     Copies one of the app's SQLite databases to a temp dir, **including its `-wal`** — without it you
@@ -1625,17 +1635,24 @@ def pull_db(alias, pkg=DEFAULT_PKG):
     """
     rel = store_path(alias, DBS, "database")
     require_run_as(pkg)
-    tmp = tempfile.mkdtemp(prefix="qa_db_")
-    name = os.path.basename(rel)
-    for suffix in ("", "-wal", "-shm"):
-        data = read_app_file(rel + suffix, pkg)
-        if data:
-            with open(os.path.join(tmp, name + suffix), "wb") as f:
-                f.write(data)
-    path = os.path.join(tmp, name)
-    if not os.path.exists(path):
-        shutil.rmtree(tmp, ignore_errors=True)
+    for _ in range(5):
+        # A checkpoint between the reads restarts the log, and the old main file with the new `-wal` is a
+        # database that never existed: rows missing, no error. Its header (the salts) says it happened.
+        # `-shm` is not copied: SQLite builds it again from the log.
+        before = read_wal(rel, pkg, "head", "-c", "32")
+        main, wal = read_app_file(rel, pkg), read_wal(rel, pkg, "cat")
+        if before == wal[:32] == read_wal(rel, pkg, "head", "-c", "32"):
+            break
+    else:
+        raise SystemExit(f"{rel} was being written on every one of 5 reads, so no copy of it is whole. "
+                         "Let the app finish what it is doing (a sync?) and ask again.")
+    if main is None:
         raise SystemExit(not_there(rel, pkg))
+    path = os.path.join(tempfile.mkdtemp(prefix="qa_db_"), os.path.basename(rel))
+    for suffix, data in (("", main), ("-wal", wal)):
+        if data or not suffix:
+            with open(path + suffix, "wb") as f:
+                f.write(data)
     return path
 
 
@@ -1643,9 +1660,19 @@ KEY_COLUMNS = ("key", "name", "pref_key", "_key", "setting", "property", "field"
 VALUE_COLUMNS = ("value", "val", "_value", "data", "content")
 
 
-def scrambled_copy(con):
-    """A copy of the database, in memory, with every secret value replaced by a random one — and the
-    tables it could not do that to.
+def is_plain_id(name, declared, rowid):
+    """A whole number that names a row, not a credential: `session_id INTEGER` (workouts, charging sessions —
+    every join on it was refused as a guess at a secret), or any `…_id INTEGER PRIMARY KEY`. A PIN is a
+    number too, and so may be a word the project listed: those stay secret."""
+    words = secret_words(name)
+    return "INT" in declared.upper() and not words & OWN_WORDS and (
+        words <= {"session", "sessionid", "sessid"} or (rowid and re.search(r"_(?:id|ID)$|[a-z]I[Dd]$", name) is not None))
+
+
+def scrambled_copy(con, read):
+    """A copy of the database, in memory, with every secret value in the `read` (table, column) pairs replaced
+    by a stand-in; the columns it could not do that to; the columns that only look secret; and the function
+    that put stand-ins inside JSON.
 
     A query run on both tells which cells DEPEND on a secret: they are the ones that come out
     different. Names cannot tell — `select password p`, a subquery, a CTE or `substr(token, 1, 5)` all
@@ -1654,26 +1681,74 @@ def scrambled_copy(con):
     """
     mem = sqlite3.connect(":memory:")
     con.backup(mem)
+    salt = os.urandom(16)
+    digest = lambda v: hashlib.blake2b(repr(v).encode("utf-8", "replace"), key=salt).digest()      # noqa: E731
+
+    def stand_in(v):
+        # The same type, because text over an INTEGER PRIMARY KEY is an error that left the whole table as it
+        # was (measured); and the same secret gives the same stand-in, so two tables still join on it.
+        if isinstance(v, (int, float)):
+            return int.from_bytes(digest(v)[:7], "big")
+        return digest(v)[:16] if isinstance(v, bytes) else "\u00a7" + digest(v).hex()[:16]
+
+    def other_characters(value):
+        """Every character another one of its kind, and the JSON around them as it was, so the rest of the
+        document still answers: its length, a `like`, the fields that are no secret."""
+        turn = iter(digest(value) * (len(value) // 64 + 1))
+
+        def one(m):
+            c = m.group()
+            if len(c) > 1:                                   # a key, null, an escape: not a character of the secret
+                return c
+            n = next(turn)
+            return str((int(c) + n % 8) % 9 + 1) if c in "0123456789" else chr(97 + (ord(c) - 97 + 1 + n % 25) % 26)
+        return re.sub(r'\\*"[^"\\]*\\*"\s*:|\b(?:true|false|null)\b|\\+(?:u[0-9a-fA-F]{4}|.)|[^\s"{}\[\],:]', one, value)
+
+    def mask(text):
+        return replace_in_json(text, other_characters)
+
+    @functools.lru_cache(maxsize=1)                         # asked twice for a cell that changes: whether, and to what
+    def mask_or_null(text):
+        masked = mask(text)
+        return None if masked == text else masked
+
     mem.create_function("qa_secret", 1, lambda k: int(looks_secret(str(k or ""))))
+    mem.create_function("qa_stand_in", 1, stand_in)
+    mem.create_function("qa_mask", 1, mask_or_null)
+    mem.execute("pragma ignore_check_constraints = on")
     quoted = lambda name: '"' + name.replace('"', '""') + '"'          # noqa: E731
-    other = "'\u00a7' || hex(randomblob(8))"
-    failed = []
+    unmasked, ids, secrets = set(), set(), set()
     for (name,) in mem.execute("select name from sqlite_master where type = 'trigger'").fetchall():
         mem.execute(f"drop trigger {quoted(name)}")
     tables = [r[0] for r in mem.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")]
     for table in tables:
-        try:
-            cols = [r[1] for r in mem.execute(f"pragma table_info({quoted(table)})")]
-            for c in (c for c in cols if looks_secret(c)):
-                mem.execute(f"update {quoted(table)} set {quoted(c)} = {other} "
-                            f"where {quoted(c)} is not null and {quoted(c)} != ''")
-            key = next((c for c in cols if c.lower() in KEY_COLUMNS), None)
-            for v in (c for c in cols if key and c.lower() in VALUE_COLUMNS):
-                mem.execute(f"update {quoted(table)} set {quoted(v)} = {other} "
-                            f"where qa_secret({quoted(key)}) and {quoted(v)} is not null and {quoted(v)} != ''")
-        except sqlite3.Error:
-            failed.append(table)
-    return mem, failed
+        cols = mem.execute(f"pragma table_info({quoted(table)})").fetchall()
+        only_key = sum(1 for c in cols if c[5]) == 1
+        key = next((c[1] for c in cols if c[1].lower() in KEY_COLUMNS), None)
+        wanted, stored = {c for t, c in read if t == table.lower()}, {c[1].lower() for c in cols}
+        if wanted - stored - {"rowid"}:
+            wanted = stored                                  # a generated column: made from the others
+        for _, name, declared, _, _, pk in cols:
+            if name.lower() not in wanted:
+                continue
+            c, secret = quoted(name), looks_secret(name)
+            if secret and is_plain_id(name, declared, pk and only_key):
+                ids.add(name.lower())
+                continue
+            # `length`, not `!= ''`: comparing asks for the column's collation, and Android's own (LOCALIZED)
+            # does not exist here. With an index on it nothing can be written, and the column is `unmasked`.
+            changes = [(c, "length(%s) > 0" % c, "qa_stand_in")] if secret else [(c, f"typeof({c}) = 'text' and qa_mask({c}) is not null", "qa_mask")]
+            if key and name.lower() in VALUE_COLUMNS and not secret:
+                changes.insert(0, (c, f"qa_secret({quoted(key)}) and length({c}) > 0", "qa_stand_in"))
+            if secret:
+                secrets.add(name.lower())
+            for column, where, how in changes:
+                try:
+                    mem.execute(f"update {quoted(table)} set {column} = {how}({column}) where {where}")
+                except sqlite3.Error:
+                    if mem.execute(f"select 1 from {quoted(table)} where {where} limit 1").fetchone():
+                        unmasked.add(name.lower())           # a real secret is left; a plain title is not one
+    return mem, unmasked, ids - secrets, mask
 
 
 def query(path, sql):
@@ -1682,35 +1757,53 @@ def query(path, sql):
     Read-only, and it says so: an `update`/`delete` used to run against the **temp copy** pulled from
     the device and print nothing, so it looked like a write that worked and changed nothing (audit).
     """
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    words = re.sub(r"--[^\n]*|/\*.*?\*/|;", " ", sql, flags=re.S).split()
+    if not words:
+        raise SystemExit(f"no SQL to run: {sql!r}. An unset shell variable? `ui.py db <alias> \"select …\"`")
+    # Quoted: Firestore's `firestore.%5BDEFAULT%5D…` was decoded into another name and never opened.
+    con = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True)
+    read = set()
+
+    def note(action, table, column, *_):
+        if action == sqlite3.SQLITE_READ and column:
+            read.add((table.lower(), column.lower()))
+        return sqlite3.SQLITE_OK
+
     try:
+        con.set_authorizer(note)
         cur = con.execute(sql)
         if cur.description is None:
-            raise SystemExit(f"`db` only reads: {sql.split()[0].lower()!r} would change the copy pulled from "
+            raise SystemExit(f"`db` only reads: {words[0].lower()!r} would change the copy pulled from "
                              "the device, not the app's store. Drive the app to change its data (R10).")
         cols = [d[0] for d in cur.description]
         rows = cur.fetchall()
-        mem, unscrambled = scrambled_copy(con)
+        mem, unmasked, ids, mask = scrambled_copy(con, frozenset(read))
         try:
             other = mem.execute(sql).fetchall()
         finally:
             mem.close()
-    except sqlite3.Error as e:
+    except (sqlite3.Error, sqlite3.Warning) as e:      # two statements are a Warning until Python 3.11
         # A typo'd column used to end in a Python traceback; the database's own words are the answer.
         raise SystemExit(f"SQL error: {e} — in: {sql}")
     finally:
         con.close()
-    if unscrambled and any(looks_secret(t) for t in re.findall(r"[A-Za-z_]\w*", sql)) and " as " in sql.lower():
-        # Where the copy could not be made, names are all there is to go by — the old rule stands.
-        raise SystemExit(f"a secret-looking column behind an alias or an expression can't be hidden in "
-                         f"{', '.join(unscrambled)} — select it by its own name (R11)")
+    for name in sorted(unmasked):
+        # The copy still holds the real value here, so a cell that depends on it cannot be told: only the
+        # column itself, under its own name and named nowhere else, is known to come out hidden.
+        named = len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", sql, re.I))
+        out = [c.lower() for c in cols]
+        if name not in out or named > out.count(name) or (name in VALUE_COLUMNS and not set(out) & set(KEY_COLUMNS)):
+            raise SystemExit(f"the secret in {name!r} can't be hidden behind an alias, an expression or a condition in "
+                             "this table — select it by its own name, and a settings value beside its key (R11)")
     if len(other) != len(rows):
         # Which rows come back depends on a secret's VALUE: the answer itself says what the value is.
         raise SystemExit("this query chooses its rows by the value of a secret (the same query over other "
                          "secret values returns a different number of rows), so its result would say what "
-                         "the value is. Ask whether it is set — `is not null`, `!= ''` — not what it is (R11).")
-    depends = [[a != b for a, b in zip(r, o)] for r, o in zip(rows, other)]
-    secret = [looks_secret(c) for c in cols]
+                         "the value is. Ask whether it is set — `is not null`, `!= ''` — not what it is (R11). "
+                         "If that column is an ordinary id kept as text, read each table on its own.")
+    # A JSON cell that differs only in the secrets inside it is not hidden whole: they are, when it prints.
+    depends = [[a != b and not (isinstance(a, str) and mask(a) == b) for a, b in zip(r, o)] for r, o in zip(rows, other)]
+    secret = [looks_secret(c) and c.lower() not in ids for c in cols]
     # A settings table is `(key, value)`: no column name is secret, and the secret sits in the value
     # of the row whose key says so — `password | hunter2` printed in full (measured).
     key_col = next((i for i, c in enumerate(cols) if c.lower() in KEY_COLUMNS), None)
@@ -1731,7 +1824,9 @@ def query(path, sql):
             for i in val_cols:
                 row_secret[i] = True
         print(" | ".join(
-            "" if v is None or v == "" else HIDDEN if hide else hide_secrets_in_text(str(v))
+            "" if v is None or v == "" else HIDDEN if hide
+            # `file` refuses binary because it can hold a session; WorkManager's `input` does (audit).
+            else f"<blob, {len(v)} bytes>" if isinstance(v, bytes) else hide_secrets_in_text(str(v))
             for v, hide in zip(r, row_secret)
         ))
     return rows
@@ -1756,6 +1851,8 @@ def app_file(alias, pkg, out=None):
     data = read_app_file(rel, pkg)
     if data is None:
         raise SystemExit(not_there(rel, pkg))
+    if not data:
+        print(f"({rel} is there, and it is empty: 0 bytes)", file=sys.stderr)
     if out:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         with open(out, "wb") as f:
