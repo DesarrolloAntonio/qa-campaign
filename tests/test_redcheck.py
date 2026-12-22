@@ -388,6 +388,9 @@ class OneTestOneAnswer(Runs):
         r = self.judged("green", "FooTest.saves (offline)", {self.OUTER: two}, code=1)
         self.assertEqual(0, r.returncode, r.stdout + r.stderr)
         self.assertSaid(r, "GREEN: 1 passed")
+        r = self.judged("green", "FooTest.saves", {self.OUTER: two}, code=1)
+        self.assertEqual(2, r.returncode, "`saves` is neither of them")
+        self.assertSaid(r, "FooTest.saves (offline)")
 
     def test_a_method_that_is_not_there_gets_the_names_that_are(self):
         r = self.judged("red", "FooTest.testSvae", {self.OUTER: junit(FAIL)}, code=1)
