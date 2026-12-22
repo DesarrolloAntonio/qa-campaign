@@ -164,6 +164,16 @@ class ApkCheck(Case):
             with self.subTest(how):
                 self.assertAnswer(2, self.check(xml=manifest(**how)), "one of several that install together")
 
+    def test_a_base_apk_that_only_misses_its_images_has_no_native_code(self):
+        # What bundletool writes for an app with no native code: the flag is set, and the list says for what.
+        flag = {"more": [("meta-data", {NAME: "com.android.vending.splits.required", VALUE: True})]}
+        r = self.check(xml=manifest({REQUIRED_SPLIT_TYPES: "base__density"}, **flag))
+        self.assertAnswer(0, r, "no native code: no .so under lib/", "OK:")
+        for types in ("base__abi,base__density", "base__density,camera__module"):
+            with self.subTest(types):
+                self.assertAnswer(2, self.check(xml=manifest({REQUIRED_SPLIT_TYPES: types}, **flag)),
+                                  "one of several that install together")
+
     def test_a_split_does_not_vouch_for_the_app(self):
         # A split carries neither debuggable nor targetSdkVersion: they are the base APK's to say.
         r = self.check((ARM, elf(16384), 0), xml=manifest({"split": "config.arm64_v8a"}, sdk={}))
@@ -198,6 +208,9 @@ class ApkCheck(Case):
     def test_a_broken_manifest_is_not_an_ok(self):
         whole = manifest()
         for name, xml in (("cut short", whole[:-10]), ("no elements", axml([])),
+                          # A damaged chunk is skipped like an unknown one, and debuggable goes with it.
+                          ("no application", axml([("manifest", {"package": PKG, VERSION_CODE: 4200}),
+                                                   ("uses-sdk", {TARGET_SDK: 36})])),
                           ("a chunk of size 0", whole[:8] + struct.pack("<HHI", 1, 28, 0) + whole[16:])):
             with self.subTest(name):
                 self.assertAnswer(2, self.check(xml=xml), "COULD NOT TELL: AndroidManifest.xml")

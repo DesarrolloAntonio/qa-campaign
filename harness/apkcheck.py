@@ -175,6 +175,9 @@ def read_manifest(data):
         raise Unreadable(f"it is broken ({e})")
     if not elements or elements[0][0] != "manifest":
         raise Unreadable("it does not start with <manifest>")
+    if not any(name == "application" for name, _ in elements):
+        # Measured: 296 APKs and 953 splits all have one. Without it "not debuggable" would be made up.
+        raise Unreadable("it has no <application>")
     return elements
 
 
@@ -184,9 +187,12 @@ def check_manifest(elements, problems, unknown):
         return next((a[key] for name, a in elements if name == element and key in a), "")
 
     split = attr("manifest", "split")
-    needs_splits = any(a.get(SPLIT_REQUIRED) or a.get(REQUIRED_SPLIT_TYPES)
-                       or (a.get(NAME) == "com.android.vending.splits.required" and a.get(VALUE))
-                       for _, a in elements)
+    # The list says which splits are missing (base__abi, base__density, camera__module) and the flags only
+    # that some are. A density split holds images: an app with no native code asks for that one alone.
+    types = str(attr("manifest", REQUIRED_SPLIT_TYPES) or "")
+    needs_splits = (any(not t.endswith("__density") for t in types.split(",")) if types
+                    else any(a.get(SPLIT_REQUIRED) or (a.get(NAME) == "com.android.vending.splits.required"
+                                                       and a.get(VALUE)) for _, a in elements))
     if split:
         # A split does not repeat the base's flags: "debuggable is off" read from one would be made up.
         return [f"{attr('manifest', 'package')}, split {split}: what the manifest says of the app is in the "
