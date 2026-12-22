@@ -111,6 +111,8 @@ class LogLines(StoreCase):
             "GET https://h.example.com/x;jsessionid=SEC1?page=2": ("SEC1", "h.example.com/x"),
             "POST https://h.example.com/f?_csrf_token=SEC1&page=2": ("SEC1", "page=2"),
             "dsn postgres://ana:SEC1@SEC2@h.example.com/x": ("SEC1 SEC2", "ana h.example.com/x"),
+            '{"url":"https://h.example.com/x","msg":"password:SEC1"}': ("SEC1", "h.example.com/x msg"),
+            "url=https://h.example.com/x,token:SEC1": ("SEC1", "h.example.com/x"),
         }, inline=True)
 
     def test_a_url_with_no_credential_prints_whole(self):
@@ -146,6 +148,15 @@ class LogLines(StoreCase):
         self.assertHides({"Session(user=ana, token=nullSEC1)": ("nullSEC1", "ana"),
                           "Session(user=ana, token=SEC1)": ("SEC1", "ana")}, inline=True)
 
+    def test_a_password_that_is_null_or_empty_shows_as_it_is(self):
+        # `null,"pwd` was read as the password: `{"password":<hidden>":"",…}`, a logout that looked like a login.
+        self.assertUntouched('{"password":null,"pwd":"","user":"ana"}', '[{"password":null},{"password":null}]',
+                             '{"hasPassword":false,"n":1}', "Login(password=, user=ana)", "password=,user=ana",
+                             "Login(user=ana, password=)", "Session(user=ana, token=)", inline=True)
+        self.assertHides({'{"password":"SEC1","user":"ana"}': ("SEC1", '"user":"ana"'),
+                          "Login(password=,SEC1, user=ana)": ("SEC1", "user=ana"),
+                          "Login(user=ana, password=.SEC1)": ("SEC1", "ana")}, inline=True)
+
     def test_a_password_with_punctuation_is_hidden_to_its_end(self):
         self.assertHides({
             "Login(user=ana, password=ab,SEC1!)": ("SEC1", "ana"),
@@ -172,6 +183,24 @@ class NestedSecrets(StoreCase):
             '{"h":"[{\\"name\\":\\"Authorization\\",\\"value\\":\\"Bearer SEC1\\"}]","n":7}': ("SEC1", '"n":7'),
         })
         self.assertUntouched('[{"name":"Accept","value":"json"},{"name":"theme","value":"dark"}]')
+
+    def test_the_name_beside_a_value_is_a_word_not_an_object(self):
+        # An object under `key` that said "token" anywhere inside hid the `value` beside it.
+        self.assertUntouched('{"key":{"id":3,"kind":"token"},"value":"plain"}')
+
+    def test_four_times_the_text_does_not_take_sixteen_times_as_long(self):
+        # Copying the rest of the text at every URL, or reading a nested object again at every level, takes
+        # sixteen times as long for four times the text: 40 KB of `{"name":{…` took 14 s.
+        code = ("import sys, time; sys.path.insert(0, %r); import ui\n"
+                "def cost(text):\n"
+                "    start = time.process_time(); ui.hide_secrets_in_text(text); return time.process_time() - start\n"
+                "for make in (lambda n: '{\"name\":' * n, lambda n: '{\"u\":\"https://h.example.com/a.png\"},' * 3 * n):\n"
+                "    cost(make(50)); print(min(cost(make(2000)) for _ in range(3)) / min(cost(make(500)) for _ in range(3)))\n"
+                % os.path.dirname(UI))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env())
+        self.assertEqual(0, r.returncode, r.stderr)
+        for ratio in map(float, r.stdout.split()):
+            self.assertLess(ratio, 8, r.stdout)
 
     def test_a_string_set_under_a_secret_name_is_hidden(self):
         out = self.file('<map>\n    <set name="auth_tokens">\n        <string>SEC1</string>\n'
@@ -339,6 +368,18 @@ class Queries(StoreCase):
         self.assertNotIn("SEC1", out)
         self.assertIn('"theme":"dark"', out)
 
+    def test_a_search_index_answers_and_hides_like_any_table(self):
+        # Room's @Fts4. Its text lives in `<table>_content`: written twice, the cell came out hidden whole, and
+        # where SQLite protects that table every query was refused over a column (`c1body`) nobody named.
+        for fts in ("fts4", "fts5"):
+            self.table(f"create virtual table {fts} using {fts}(title, body, session_note)",
+                       (f"insert into {fts} values ('milk', ?, 'SEC2')", ('{"token":"SEC1","n":1} buy',)))
+            self.assertIn("title\nmilk\n", self.answers(f"select title from {fts} where {fts} match 'milk'"))
+            self.assertIn('milk | {"token":<hidden>,"n":1} buy | <hidden>', self.answers(f"select * from {fts}"))
+            for sql in (f"select session_note x from {fts}", f"select substr(body, 11, 4) x from {fts}"):
+                self.assertEqual("x\n<hidden>\n", self.answers(sql), sql)
+        self.assertNotIn("SEC", self.answers("select c2 x, substr(c1, 11, 4) y from fts5_content"))
+
     def test_the_rest_of_a_json_column_still_answers(self):
         text = '{"n":12,  "token":"SEC1","pins":{"a":5},"theme":"dark"}'
         self.table("create table cache(id integer, json text)", ("insert into cache values (1, ?)", (text,)))
@@ -398,6 +439,19 @@ class Copies(StoreCase):
         r = self.run_ui("db", "app.db", "select count(*) from items", STUB_AFTER_CAT=busy)
         self.assertEqual("count(*)\n101\n", r.stdout, r.stderr)
 
+    def test_a_write_ahead_log_is_read_on_an_old_phone(self):
+        # `head -c` came to Android after 8: without it the header read empty, never matched, and every
+        # database with a log was refused as "being written". The stub's `head` has no `-c` either.
+        path = os.path.join(self.data, "databases", "app.db")
+        con = sqlite3.connect(path)
+        self.addCleanup(con.close)
+        con.execute("pragma journal_mode=wal")
+        con.execute("create table items(id integer)")
+        con.execute("insert into items values (41)")
+        con.commit()
+        self.assertEqual("id\n41\n", self.answers("select id from items"))
+        self.assertEqual(4, len([c for c in self.adb_calls() if c.startswith("exec-out")]), "one whole copy, no retries")
+
     def test_a_file_that_is_there_is_not_said_to_be_missing(self):
         self.put("files/empty.json", "")
         r = self.run_ui("file", "files/empty.json")
@@ -443,6 +497,14 @@ class Processes(StoreCase):
             fh.write("11-21 10:00:00.500  5555  5555 D Tag     : b0\n11-21 10:00:01.500  5555  5555 D Tag     : b1\n")
         r = self.run_ui("log", STUB_PID=4242, STUB_PS=self.PS, STUB_APPLOG_4242=a, STUB_APPLOG_5555=b)
         self.assertEqual(["a0", "b0", "a1", "b1", "a2"], [x.split(": ")[1] for x in r.stdout.splitlines()])
+
+    def test_a_clock_set_back_does_not_reorder_the_log(self):
+        # A campaign that tests an expiry moves the date: sorted by time, the end came out before the start.
+        path = os.path.join(self.dir, "clock.log")
+        with open(path, "w") as fh:
+            fh.write("12-31 23:59:59.000  4242  4242 D Tag     : first\n01-01 00:00:01.000  4242  4242 D Tag     : second\n")
+        r = self.run_ui("log", STUB_PID=4242, STUB_APPLOG=path)
+        self.assertEqual(["first", "second"], [x.split(": ")[1] for x in r.stdout.splitlines()])
 
     def test_only_the_service_running_is_running(self):
         r = self.run_ui("log", STUB_PS=f"PID NAME\n5555 {PKG}:sync\n",
@@ -559,6 +621,24 @@ class Claims(StoreCase):
         self.assertEqual(0, r.returncode, r.stderr)
         self.assertEqual(["avd-Tab"], self.claimed())
         self.assertSaid(self.run_ui("--device", "tablte", "release"), "unknown device alias")
+
+    def test_an_emulator_already_shut_down_is_released_by_its_serial_too(self):
+        # Claimed under its name while it ran; off, nothing ties `emulator-5554` to that name but the claim.
+        self.processes(self.emulator("Pixel_8", 5554))
+        self.assertEqual(0, self.run_ui("--device", "phone", "claim").returncode)
+        self.lock("avd-Tab", "LIVE")
+        self.assertEqual(["avd-Pixel_8", "avd-Tab"], self.claimed())
+        self.processes()
+        self.assertSaid(self.run_ui("--device", "phone", "release"), "released: avd-Pixel_8")
+        self.assertEqual(["avd-Tab"], self.claimed())
+
+    def test_an_emulator_managed_by_its_name_is_not_rotated(self):
+        # `managedDevices` took an alias or a serial; `avd:Pixel_8`, as `devices` writes it, protected nothing.
+        self.processes(self.emulator("Pixel_8", 5554))
+        self.write_config(devices={"phone": "avd:Pixel_8"}, managedDevices=["avd:Pixel_8"])
+        r = self.run_ui("--device", "phone", "rotate", "1")
+        self.assertNotEqual(0, r.returncode, r.stdout)
+        self.assertSaid(r, "is in managedDevices")
 
     def test_avds_says_who_has_an_emulator_it_cannot_name(self):
         # Started without -port, its claim is under the serial, and `avds` looked under the name only.

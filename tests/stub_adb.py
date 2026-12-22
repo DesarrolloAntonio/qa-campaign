@@ -29,7 +29,7 @@ on the allow-list.
     STUB_PACKAGES               comma-separated installed packages, for `pm list packages <prefix>`
     STUB_IME                    `dumpsys window InputMethod` output
     STUB_DATA                   a folder served as the app's data folder to `exec-out run-as <pkg> cat <path>`
-                                (and to `head -c`, and to `run-as <pkg> find`)
+                                (and to `dd bs= count= if=`, and to `run-as <pkg> find`)
     STUB_AFTER_CAT              a Python script run once, on that file, after the first `cat` of a `.db`: what
                                 the app does between two of the harness's reads
     STUB_CRASHES                what `logcat -b crash -d` prints; unset = an empty crash buffer
@@ -109,14 +109,19 @@ if args[0] in ("reverse", "forward", "wait-for-device", "install", "uninstall", 
 if args[0] == "exec-out" and env("STUB_DATA") and args[1:2] == ["run-as"]:
     # adb joins its arguments with spaces and the device's shell splits them again.
     words = shlex.split(" ".join(args[3:]))
-    if words[0] in ("cat", "head"):
-        limit = int(words[2]) if words[0] == "head" else None
+    if words[0] == "head" and "-c" in words:                 # Android 8 and older
+        out("head: Unknown option c", 1)
+    if words[0] in ("cat", "dd"):
+        given = dict(w.split("=", 1) for w in words[1:]) if words[0] == "dd" else {}
+        limit = int(given["bs"]) * int(given["count"]) if given else None
         code = 0
-        for name in words[3:] if limit else words[1:]:
+        for name in [given["if"]] if given else words[1:]:
             path = os.path.join(env("STUB_DATA"), name)
             if os.path.isfile(path):
                 with open(path, "rb") as fh:
                     sys.stdout.buffer.write(fh.read(limit) if limit else fh.read())
+                if given:                                    # its report comes on the same channel
+                    sys.stdout.buffer.write(b"1+0 records in\n1+0 records out\n")
             else:
                 sys.stdout.write(f"{words[0]}: {name}: No such file or directory\n")
                 code = 1

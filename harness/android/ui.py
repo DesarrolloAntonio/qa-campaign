@@ -49,6 +49,7 @@ import datetime
 import fcntl
 import functools
 import hashlib
+import heapq
 import html
 import os
 import re
@@ -819,17 +820,19 @@ def app_log(pkg, lines=300, grep=None):
     processes = app_processes(pkg)
     if not processes:
         raise SystemExit(f"{pkg} is not running — launch it first: `log` reads the running process only")
-    read, streams = [], {}
+    logs, streams = [], {}
     for pid in processes:
-        stamp = ""
+        stamp, lines_read = "", []
+        logs.append(lines_read)
         for line in adb("logcat", f"--pid={pid}", "-t", str(lines)).splitlines():
             # Hide inside the message only: the "Tag : " header reads like "key: value", and a tag named
             # RtrSession hid the word after it (measured here, on a fake log, before shipping).
             m = LOG_HEADER_RE.match(line)
             head, message = m.groups() if m else ("", line)
             stamp = head[:18] or stamp
-            read.append((stamp, head, message))
-    read.sort(key=lambda entry: entry[0])                    # stable: one process keeps its own order
+            lines_read.append((stamp, head, message))
+    # Merged, not sorted: one process keeps its own order also when the clock is set back.
+    read = list(heapq.merge(*logs, key=lambda entry: entry[0]))
     for i, (_, head, _) in enumerate(read):
         streams.setdefault(head[18:], []).append(i)
     messages = [message for _, _, message in read]
@@ -1396,7 +1399,7 @@ def holds_nothing(value):
     """Empty, a flag or a null: not a secret, and hiding it makes a logout read like a session left behind.
     The brackets after it are the line's (`Session(user=ana, token=null)`)."""
     value = value.strip("\\\"' \t\r\n")
-    return (not value or value.rstrip(")]}.") in ("true", "false", "null", "None")
+    return (value.rstrip(")]}.") in ("", "true", "false", "null", "None")
             or re.fullmatch(r"\{\s*\}|\[\s*\]", value) is not None)
 
 
@@ -1408,7 +1411,7 @@ JSON_TOKEN_RE = re.compile(r'''\\*["']|[\[\]{}\x1e]''')
 JSON_BARE_RE = re.compile(r'[^,}\]\s\\"<]*')
 # Pretty-printed JSON goes on with an indented line, a quote or a closing bracket. Anything else is the
 # next message, and an object the log cut short must not swallow it.
-JSON_ENDS_RE = re.compile(r'\x1e(?![\s"}\]])')
+JSON_GOES_ON_RE = re.compile(r'[\s"}\]]')
 
 
 def value_end(text, start, slashes=0):
@@ -1422,13 +1425,11 @@ def value_end(text, start, slashes=0):
     first = JSON_TOKEN_RE.match(text, start)
     if not first or first.group() in ("]", "}", LINE_BREAK) or (first.group() not in "[{" and len(first.group()) != slashes + 1):
         return JSON_BARE_RE.match(text, start).end()
-    ends = JSON_ENDS_RE.search(text, start) if LINE_BREAK in text else None
-    ends = ends.start() if ends else len(text)
     quote, depth = None, 0
-    for m in JSON_TOKEN_RE.finditer(text, start, ends):
+    for m in JSON_TOKEN_RE.finditer(text, start):
         token = m.group()
         if token == LINE_BREAK:                              # no string goes over a line: it was cut
-            if not depth:
+            if not depth or not JSON_GOES_ON_RE.match(text, m.end()):
                 return m.start()
             quote = None
         elif token in "[]{}":
@@ -1442,7 +1443,7 @@ def value_end(text, start, slashes=0):
             quote = None if quote else token[-1]
             if not quote and not depth:
                 return m.end()
-    return ends
+    return len(text)
 
 
 def replace_in_json(text, stand_in):
@@ -1459,7 +1460,7 @@ def replace_in_json(text, stand_in):
         if key in ("name", "key"):
             # {"name":"Authorization","value":"Bearer …"}: HTTP inspectors and HAR files keep headers so, in
             # either order, and the word that says it is a secret is the other field's value.
-            end = value_end(text, start, slashes)
+            end = start if text[start:start + 1] in ("{", "[") else value_end(text, start, slashes)
             named = end if looks_secret(text[start:end]) else None
         elif key == "value" and not secret:
             secret = named is not None and not re.search(r"[{}\[\]]", text[named:m.start()])
@@ -1492,7 +1493,8 @@ def hide_xml(text):
     return re.sub(r'(name="(?P<key>[^"]+)"[^>]*?value=")(?P<val>[^"]*)(?P<end>")', sub, text)
 
 
-INLINE_KEY_RE = re.compile(r"""\b(?P<key>[A-Za-z_][\w.\-]*)["']?\s*(?P<sep>[=:])\s*""")
+URL_RE = re.compile(r"""[^\s"'<>\\,;{}]*""")               # as far as minified JSON, which has no spaces, goes on after it
+INLINE_KEY_RE = re.compile(r"""\b(?P<key>[A-Za-z_][\w.\-]*)(?P<q>["']?)\s*(?P<sep>[=:])\s*""")
 # A quoted value, then a hex id with spaces (nfcId=04 a1 b2 c3), then one word. `&` ends a word too: a form
 # body is `grant_type=refresh&refresh_token=abc` on one line. The quote that closes a label (`"Password:","x"`)
 # opens no value.
@@ -1500,9 +1502,9 @@ INLINE_VALUE_RE = re.compile(r"""(?!["']\s*[,}\]]\s*(?:["'{}\],]|\w+["']?\s*[:=]
                              r"""(?:"(?:[^"\\\n]|\\.)*(?:"|$|(?=\n))|'(?:[^'\\\n]|\\.)*(?:'|$|(?=\n)))"""
                              r"""|[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2})+|[^\s,;&}\]"'<]+""")
 # A password carries punctuation — `password=ab,cd9!` printed `,cd9!` — so it ends only where the line shows
-# another field, a closing quote or bracket, or a space.
-PASSWORD_VALUE_RE = re.compile(r"""[^\s&"'<{\[](?:[^\s&]*?)(?=[)\]}"',;.]*(?:\s|$)|&|[,;][\w.\-]+["']?\s*[=:]"""
-                               r"""|\\*["']\s*[,:}\]]|</)""")
+# another field, a closing quote or bracket, or a space. Where it would end at once there is none (`password=, user=ana`).
+PASSWORD_END = r"""[)\]}"',;.]*(?:\s|$)|&|[,;][\w.\-]+["']?\s*[=:]|\\*["']\s*[,:}\]]|</"""
+PASSWORD_VALUE_RE = re.compile(rf"""(?!{PASSWORD_END})[^\s&"'<{{\[][^\s&]*?(?={PASSWORD_END})""")
 
 
 def hide_inline(text):
@@ -1515,9 +1517,10 @@ def hide_inline(text):
             return "".join(out) + text[done:]
         pos = start = m.end()
         if text.startswith("//", start):
-            url_end = start + len(text[start:].split(None, 1)[0])
-        # Inside a URL a colon is a port or part of the path: `https://auth.example.com:8443/v1`.
-        if not looks_secret(m.group("key")) or (m.group("sep") == ":" and m.start() < url_end):
+            url_end = URL_RE.match(text, start).end()
+        # A colon after `"key"` is JSON, and `hide_json` has read its value: here `null,"user"` was a password.
+        # Inside a URL it is a port or part of the path: `https://auth.example.com:8443/v1`.
+        if not looks_secret(m.group("key")) or (m.group("sep") == ":" and (m.group("q") == '"' or m.start() < url_end)):
             continue
         if text[start:start + 1] in ("{", "["):
             end = value_end(text + "\n", start)
@@ -1620,10 +1623,13 @@ def not_there(rel, pkg):
             "`ui.py files` lists every file the app has.")
 
 
-def read_wal(rel, pkg, *how):
-    """The database's `-wal` read with `how`, or nothing when there is none (an error is text: no magic number)."""
-    data = adb("exec-out", "run-as", pkg, *how, shlex.quote(rel + "-wal"), binary=True, check=False)
-    return data if data[:3] == b"\x37\x7f\x06" else b""
+def read_wal(rel, pkg, header=False):
+    """The database's `-wal`, or its header only; nothing when there is none (an error is text: no magic number).
+    `dd`, not `head -c`: Android 8 has no `-c`. What it reports comes on the same channel, after the bytes."""
+    wal = shlex.quote(rel + "-wal")
+    data = adb("exec-out", "run-as", pkg, *(("dd", "bs=32", "count=1", "if=" + wal) if header else ("cat", wal)),
+               binary=True, check=False)
+    return (data[:32] if header else data) if data[:3] == b"\x37\x7f\x06" else b""
 
 
 def pull_db(alias, pkg=DEFAULT_PKG):
@@ -1637,9 +1643,9 @@ def pull_db(alias, pkg=DEFAULT_PKG):
         # A checkpoint between the reads restarts the log, and the old main file with the new `-wal` is a
         # database that never existed: rows missing, no error. Its header (the salts) says it happened.
         # `-shm` is not copied: SQLite builds it again from the log.
-        before = read_wal(rel, pkg, "head", "-c", "32")
-        main, wal = read_app_file(rel, pkg), read_wal(rel, pkg, "cat")
-        if before == wal[:32] == read_wal(rel, pkg, "head", "-c", "32"):
+        before = read_wal(rel, pkg, header=True)
+        main, wal = read_app_file(rel, pkg), read_wal(rel, pkg)
+        if before == wal[:32] == read_wal(rel, pkg, header=True):
             break
     else:
         raise SystemExit(f"{rel} was being written on every one of 5 reads, so no copy of it is whole. "
@@ -1721,13 +1727,19 @@ def scrambled_copy(con, read):
     unmasked, ids, secrets = set(), set(), set()
     for (name,) in mem.execute("select name from sqlite_master where type = 'trigger'").fetchall():
         mem.execute(f"drop trigger {quoted(name)}")
-    tables = [r[0] for r in mem.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")]
+    # A search index (Room's @Fts4) keeps its text in `<index>_content` and is written through its own name:
+    # written there too, a cell was masked twice, or the write was refused.
+    contents = {r[0].lower() + "_content": r[0].lower() for r in
+                mem.execute("select name from sqlite_master where type = 'table' and sql like 'create virtual %'")}
+    tables = [r[0] for r in mem.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")
+              if r[0].lower() not in contents]
+    of_contents = {contents[t] for t, _ in read if t in contents}
     for table in tables:
         cols = mem.execute(f"pragma table_info({quoted(table)})").fetchall()
         only_key = sum(1 for c in cols if c[5]) == 1
         key = next((c[1] for c in cols if c[1].lower() in KEY_COLUMNS), None)
         wanted, stored = {c for t, c in read if t == table.lower()}, {c[1].lower() for c in cols}
-        if wanted - stored - {"rowid"}:
+        if wanted - stored - {"rowid"} or table.lower() in of_contents:
             wanted = stored                                  # a generated column: made from the others
         for _, name, declared, _, _, pk in cols:
             if name.lower() not in wanted:
@@ -2049,7 +2061,7 @@ def claim_device(serial):
                 f"`ui.py {f'--device {alias}' if alias else f'--serial {serial}'} release --force`."
             )
         with open(path + ".new", "w") as fh:
-            json.dump({"project": mine, "at": time.time()}, fh)
+            json.dump({"project": mine, "at": time.time(), "serial": serial}, fh)
         os.replace(path + ".new", path)                      # never half-written for `avds` or `release`
 
 
@@ -2061,7 +2073,7 @@ def release_locks(force=False, device=None):
     campaign stops, and `release` then refused with "no device reachable" (audit). `--force` frees
     the locks of other projects too — only when that campaign is really over.
     """
-    mine, freed, only = project_name(), [], None
+    mine, freed, only, off = project_name(), [], None, None
     if device:
         try:
             serial = resolve_device(device)
@@ -2069,8 +2081,10 @@ def release_locks(force=False, device=None):
             serial = None
         only = {f"avd-{device[4:]}"} if device.startswith("avd:") else {device_key(device)}
         only |= {f"serial-{serial}"} if serial else set()
+        # An emulator that is off is claimed under its name, and only the claim still says which serial it had.
+        off = device if f"serial-{device}" == device_key(device) else None
     for name in sorted(os.listdir(LOCK_DIR)) if os.path.isdir(LOCK_DIR) else []:
-        if not name.endswith(".json") or (only is not None and name[:-5] not in only):
+        if not name.endswith(".json"):
             continue
         path = os.path.join(LOCK_DIR, name)
         try:
@@ -2078,6 +2092,8 @@ def release_locks(force=False, device=None):
                 lock = json.load(fh)
         except (OSError, ValueError):
             lock = {}
+        if only is not None and name[:-5] not in only and (off is None or lock.get("serial") != off):
+            continue
         owner = lock.get("project", "?")
         if owner != mine and not force:
             print(f"{name[:-5]}: claimed by {owner}, left alone — `release --force` only if that campaign is over")
@@ -2256,7 +2272,7 @@ def main():
     changes = a.cmd in DEVICE_CHANGING or (a.cmd == "claim" and a.changes_device)
     if changes and MANAGED and not (a.allow_device_change or os.environ.get("QA_ALLOW_DEVICE_CHANGE")):
         serial = os.environ.get("ANDROID_SERIAL") or subprocess.run([ADB, "get-serialno"], capture_output=True, text=True).stdout.strip()
-        if serial in MANAGED or aliases_of(serial, {k: v for k, v in DEVICES.items() if k in MANAGED}):
+        if serial in MANAGED or aliases_of(serial, {k: v for k, v in DEVICES.items() if {k, v} & MANAGED}):
             raise SystemExit(
                 f"refusing: {serial} is in managedDevices — not the campaign's to alter, and this "
                 f"{'changes device-wide settings' if a.cmd != 'clear-crashes' else 'clears the device log buffers'}. "
