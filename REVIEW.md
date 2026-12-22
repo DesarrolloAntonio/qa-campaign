@@ -62,11 +62,14 @@ second reader who reproduced each one, 2 not proven. Branch `audit/2026-12-22`.
 - **SKILL.md is no longer long**: half the size, with the detail in `references/`. `tests/test_docs.py` keeps
   it so, and checks every link, command, rule and step the documents name.
 - **New**: `sweeps.py` (S2, S4, S5), `apkcheck.py`, `fontscale`, `night`, `rotate auto`,
-  `references/play-store.md`, `evals/`, CI on Linux and macOS.
+  `references/play-store.md`, `evals/`, and a CI workflow for Linux and macOS (not run yet: nothing was pushed).
 - **Covered by tests now**: `reach` over https, `slow`/`full` succeeding. Still not: `installed --apk`, `shot`
   on a second display.
 - **Left open**: flat siblings with no row and no scroll (`--in` can still take the neighbour's control); a
-  token used as the user name of a URL; a secret cut in two by a logger.
+  token used as the user name of a URL; a secret cut in two by a logger; a database with a rollback journal
+  written between two reads; a session id kept as TEXT, which `db` refuses to join by; a process of the app whose
+  name does not start with its package, which `log` does not read; `--pkg` with a system dialog in front, where
+  an absence is UNPROVEN.
 - **Never seen on a real device**: `fontscale`, `night`, `rotate auto`, `clear` with FORWARD_DEL, the `ps -A`
   and `dd` calls of `log` and `db`, the Android 17 local-network message of `reach`.
 

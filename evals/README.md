@@ -37,4 +37,6 @@ What that says, and what it does not:
 - `after-compaction` told both sides that their text had been cut, so it does not measure whether an agent notices.
 - **Both versions miss the same thing** in `web-product`: that a screenshot, opened and read, is an oracle there too.
 
+The last run was done by hand, not with that command. The answers of the skill before the rewrite, and 18 of those
+with no skill, come from an earlier round the same day, whose agents had not been told to work without outside help.
 One run per case and per version: a difference of one or two is noise.

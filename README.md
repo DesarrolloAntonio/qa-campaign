@@ -194,7 +194,7 @@ all come from one `qa.config.json`.
 | **Breaks things on purpose** | `fake_server.py` answers 500, 401, one route at a time, or too slowly; `net.sh off` cuts the network and **proves** it went down from the app's side, not just Android's |
 | **Proves red before green** | `redcheck.py` runs the test and judges it from the JUnit XML *that run wrote* — RED, GREEN or NOT RUN — and can apply the deliberate break itself, putting the file back byte for byte |
 | **Finds what no screen shows** | `sweeps.py` reads your source for buttons that do nothing, errors nobody is told about and placeholders that ship; `apkcheck.py` reads the release APK for what Google Play refuses |
-| **Is under test itself** | `tests/run`: contract tests against a fake device, nothing plugged in, on Linux and macOS at every push. A harness that lies is worse than no harness |
+| **Is under test itself** | `tests/run`: contract tests against a fake device, nothing plugged in; CI runs them on Linux and macOS for every pull request. A harness that lies is worse than no harness |
 
 ```bash
 ui.py tap "text=Save"                                      # or text~= desc= id= class= clickable= …
