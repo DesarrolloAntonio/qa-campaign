@@ -19,6 +19,22 @@ claude plugin eval <this folder's parent, installed under ~/.claude/skills> -j 3
 Or by hand: give each prompt to one agent with the skill and to one without it, and have a third grade both answers
 without knowing which is which.
 
-@@TABLE@@
+**The last run** (2026-12-22, 21 cases, 104 assertions, Claude Opus 5.6). Two graders per answer, who saw the three
+answers in a shuffled order with no name on them:
 
-One run per case and per version, graded once: a difference of one or two is noise.
+| | Grader 1 | Grader 2 |
+|---|---|---|
+| no skill | 65 | 65 |
+| the skill before the rewrite (1,168 lines) | 99 | 100 |
+| the skill now (592 lines) | 103 | 102 |
+
+What that says, and what it does not:
+
+- **The rewrite lost nothing these cases can see.** It is not proof that the new text decides better: the only case
+  with a clear difference is `report-only-red-suite` (2 of 4 before, 4 of 4 now), whose rule was added in the rewrite.
+- **Six cases do not tell a skill from no skill** (`gate-with-unproven`, `play-signing`, `red-by-crash`,
+  `cleanup-shared-records`, `severity-debug-screen`, `report-only-red-suite`): the model already answers them. They guard against the text making it worse.
+- `after-compaction` told both sides that their text had been cut, so it does not measure whether an agent notices.
+- **Both versions miss the same thing** in `web-product`: that a screenshot, opened and read, is an oracle there too.
+
+One run per case and per version: a difference of one or two is noise.

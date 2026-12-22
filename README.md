@@ -233,7 +233,8 @@ false positive costs more than a miss, because it trains you to ignore the tool 
 print a silent all-clear.
 
 **So is the text.** [`evals/`](evals/) holds situations from real campaigns and the things a good answer must do — a phone that isn't
-yours plugged in, a test that stays green when you break the code, a "Saved" the server refused. @@EVAL@@
+yours plugged in, a test that stays green when you break the code, a "Saved" the server refused.
+On 21 of them, the same model did 65 of the 104 things without the skill and 102 with it.
 
 ## Credentials, and why it never types your password
 
