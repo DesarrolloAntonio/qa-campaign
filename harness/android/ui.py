@@ -448,6 +448,8 @@ def parse_selector(sel):
         # Quotes around the whole value may delimit it or be on the screen: either reading matches. A quote at
         # one end only is the text's own — stripping it called `Delete "QA_Item1"` absent while it showed.
         readings = {val.strip()} if unquoted is None else {val.strip(), unquoted}
+        # `dump` prints a line break as \n (see one_line), and that is what gets pasted here.
+        readings |= {v.replace("\\r", "\r").replace("\\n", "\n") for v in readings}
         if key in SELECTOR_FLAGS:
             readings = {v.lower() for v in readings} & {"true", "false"}
             if op != "=" or not readings:
@@ -533,6 +535,8 @@ def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False)
     which is a guess that has held on every device tried so far.
     """
     matched = found[index or 0]
+    if len(found) == 1:
+        index = None                   # `--index 0` of one match counted nothing
     n = clickable_ancestor(matched)
     refuse_no_size(sel, n)
     w, h = screen_size()
@@ -555,9 +559,10 @@ def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False)
         raise SystemExit(f"NOT found after scrolling it clear of the system bars: {sel!r}" + (f" in {within!r}" if within else ""))
     # Even so, a place in the list means nothing once rows left or came in: `--index 7` was the next item's
     # Delete, and the first match was a row that had come in above. The WHOLE tree is compared, because with
-    # rows of one height another item lands on exactly the same bounds; a bar that does not scroll is still
-    # itself.
-    if [where(x) for x in after] != [where(x) for x in nodes]:
+    # rows of one height another item lands on exactly the same bounds. Outside anything that scrolls, the
+    # same bounds are the same control: a bottom bar, while the list above it moved.
+    fixed = where(again[index or 0]) == where(matched) and not any(p.scrollable for p in ancestors(matched))
+    if not fixed and [where(x) for x in after] != [where(x) for x in nodes]:
         counted = index is not None and not (within and len(again) == len(found))
         came_in_above = index is None and direction < 0 and not allow_any and len({id(clickable_ancestor(m)) for m in again}) > 1
         if counted or came_in_above:
@@ -662,13 +667,14 @@ def branch_of(n, scope):
 
 
 def holds_a_twin(branch, anchor, item):
-    """Does `branch` hold the counterpart of `anchor` — the title of ANOTHER item? Same class, same id and
-    same left edge; with no id to go by, also as far from its branch's top, or from its bottom (an item
-    half scrolled out is cut at one end), as the anchor is from its own item's."""
-    return any(
-        x.cls == anchor.cls and x.rid == anchor.rid and x.x1 == anchor.x1
-        and (x.rid or x.y1 - branch.y1 == anchor.y1 - item.y1 or branch.y2 - x.y2 == item.y2 - anchor.y2)
-        for x in walk_desc(branch))
+    """Does `branch` hold the counterpart of `anchor` — the title of ANOTHER item? Same class, same id, and
+    at the same place in its own item: as far in (the rows of a list, the cells of a grid) or as far down.
+    From its top or from its bottom: an item half scrolled out is cut at one end. With no id to go by, both."""
+    def twin(x):
+        across = x.x1 == anchor.x1 or (x.x1 - branch.x1, branch.w) == (anchor.x1 - item.x1, item.w)
+        down = x.y1 - branch.y1 == anchor.y1 - item.y1 or branch.y2 - x.y2 == item.y2 - anchor.y2
+        return x.cls == anchor.cls and x.rid == anchor.rid and ((across or down) if x.rid else (across and down))
+    return any(twin(x) for x in walk_desc(branch))
 
 
 def find_in(sel, within=None, nodes=None):
@@ -717,8 +723,10 @@ def find_in(sel, within=None, nodes=None):
         # nearest Delete may well be the anchor's, and two rows that merely look alike may be one card.
         proven = len(elsewhere) == len(inside) and (a_list or anchors[0].rid)
         raise (OtherItems if proven else SystemExit)(
-            f"{sel!r} is not inside the same item as {within!r}: the nearest one belongs to the list around it, "
-            "so it would be another item's. Refusing."
+            f"{sel!r} is not inside the same item as {within!r}: the nearest one "
+            + ("belongs to the list around it, so it would be another item's. Refusing." if a_list or anchors[0].rid else
+               "is in another row, which looks like another item. Refusing. If they are one card, name the control "
+               "without --in (`--index N`).")
         )
     strays = [a for a in anchors[1:] if a is not scope and scope not in ancestors(a)]
     if strays:

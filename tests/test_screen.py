@@ -94,6 +94,15 @@ class WhatASelectorMeans(Screen):
         self.passes(self.ui(QUOTED, "assert", 'text="Total qty=5"'))
         self.assertEqual(1, self.ui(QUOTED, "assert", 'text="Total qty=5"', "--absent").returncode)
 
+    def test_a_text_copied_from_dump_is_the_text_on_the_screen(self):
+        # `dump` prints a line break as \n, so that is what gets pasted: "absent", with the message showing.
+        two = screen(text("Session expired\nSign in again", (40, 200, 600, 300)))
+        self.assertSaid(self.ui(two, "dump"), r"Session expired\nSign in again")
+        for sel in (r"text=Session expired\nSign in again", r'text="Session expired\nSign in again"', r"text~=expired\nSign"):
+            self.passes(self.ui(two, "assert", sel))
+            self.assertEqual(1, self.ui(two, "assert", sel, "--absent").returncode, sel)
+        self.passes(self.ui(screen(text(r"C:\new", (40, 200, 600, 300))), "assert", r"text=C:\new"))
+
     def test_a_flag_that_is_neither_true_nor_false_is_refused(self):
         self.refuses(self.ui(QUOTED, "assert", "text=Save enabled=no", "--absent"), "enabled takes =true or =false")
         self.passes(self.ui(QUOTED, "assert", "text=Save enabled=true", "--absent"))
@@ -165,6 +174,31 @@ class InsideOneItem(Screen):
         self.refuses(r, "is not inside the same item as")
         self.assertNoInput()
 
+    def test_the_item_beside_it_is_another_item_too(self):
+        # Two columns, or a carousel: no two titles share a left edge, so the neighbour's Delete was tapped.
+        def cell(title, x, y=200, x2=None, rid="", deletes=True):
+            return n("LinearLayout", (max(x, 0), y, x2 or x + 520, y + 300),
+                     text(title, (max(x + 20, 0), y + 20, x + 300, y + 80), rid=rid),
+                     *([n("ImageButton", (x + 400, y + 180, x + 500, y + 280), desc="Delete", clickable="true")] if deletes else []))
+        titled = {"rid": PKG + ":id/title"}
+        for name, first, second in (
+                ("two columns", cell("QA_Item1", 0), cell("QA_Item2", 540, deletes=False)),
+                ("two columns, with ids", cell("QA_Item1", 0, **titled), cell("QA_Item2", 540, deletes=False, **titled)),
+                ("a first card cut by the left edge", cell("QA_Item1", -100, x2=420, **titled),
+                 cell("QA_Item2", 440, deletes=False, **titled))):
+            r = self.ui(screen(n("HorizontalScrollView", FULL, n("LinearLayout", FULL, first, second), scrollable="true")),
+                        "tap", "desc=Delete", *IN)
+            self.assertEqual([], self.taps(), name + ": another item's Delete was tapped")
+            self.refuses(r, "is not inside the same item as")
+
+    def test_a_row_whose_button_sits_with_its_date_is_one_item(self):
+        # Title and subtitle on the left, date and button on the right: two columns of ONE item.
+        row = n("ViewGroup", (0, 200, 1080, 400),
+                n("ViewGroup", (40, 220, 700, 360), text("QA_Item2", (40, 220, 340, 280)), text("3 notes", (40, 290, 340, 350))),
+                n("ViewGroup", (760, 220, 1040, 380), text("12:30", (760, 220, 900, 280)), delete(300, 380)))
+        self.passes(self.ui(screen(row), "tap", "desc=Delete", *IN))
+        self.assertEqual(["970 340"], self.taps())
+
     def test_a_control_of_the_list_itself_is_not_the_items(self):
         # QA_Item1 has no Delete either: the one there is belongs to the header, beside the items.
         header = n("LinearLayout", (0, 0, 1080, 200), text("Header", (40, 20, 500, 180)), delete(20, 180))
@@ -205,6 +239,7 @@ class InsideOneItem(Screen):
             r = self.ui(LISTS[name](card), "assert", "desc=Delete", *IN, "--absent")
             self.assertNotIn("ok:", r.stdout, name)
             self.refuses(r, "is not inside the same item as")
+            self.assertSaid(r, "If they are one card")       # and then --in cannot help: say what can
 
     def test_a_flat_list_cannot_prove_a_control_absent(self):
         # No node holds the item, so nothing says whose Delete it is — and here QA_Item2 HAS one.
@@ -277,6 +312,22 @@ class WhereATapLands(Screen):
         bar = screen(text("Home", (0, 100, 300, 200), clickable="true"), text("Home", (0, 2290, 300, 2390), clickable="true"))
         self.passes(self.ui(bar, "tap", "text=Home", "--index", "1"))
         self.assertEqual(["150 2340"], self.taps())
+
+    def test_an_index_on_a_bar_is_good_while_the_list_above_it_scrolls(self):
+        # The title says Home and so does the tab, so the tab needs its index — and the swipe moved the list.
+        def home(first):
+            return screen(text("Home", (40, 100, 400, 200)),
+                          n("RecyclerView", (0, 300, 1080, 2200), row(f"QA_Item{first}", 300), scrollable="true"),
+                          n("View", (0, 2240, 360, 2400), text("Home", (100, 2260, 260, 2390)), clickable="true"))
+        self.passes(self.scrolled(home(1), home(3), "text=Home", "--index", "1"))
+        self.assertEqual(["180 2320"], self.taps())
+
+    def test_an_index_that_counted_nothing_is_no_index(self):
+        # `--index 0` on the only Save of a form.
+        def form(y):
+            return screen(n("ScrollView", FULL, n("Button", (40, y, 1040, y + 120), text="Save", clickable="true"), scrollable="true"))
+        self.passes(self.scrolled(form(2270), form(1670), "text=Save", "--index", "0"))
+        self.assertEqual(["540 1730"], self.taps())
 
     def test_a_title_is_not_a_way_to_press_the_button_in_the_middle_of_its_card(self):
         # The card's centre is the inner button: "tap: QA_Item1", and Delete was pressed.
