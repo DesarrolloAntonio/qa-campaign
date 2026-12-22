@@ -97,7 +97,7 @@ answers are the "agreed ground" every later stop refers to.
 
 ## QA work already in the repo
 
-plan**:
+It is found by looking, not asked, and it is a **baseline, not the plan**:
 - the inventory is still derived from the product (R3); the old one is a cross-check — a control
   it lists that you didn't find was either removed or missed;
 - defects it records as fixed are **re-checked, not re-reported**: still fixed, or a regression —

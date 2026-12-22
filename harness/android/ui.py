@@ -10,6 +10,7 @@ Selectors (space-separated, ALL must match):
     desc=Settings      contentDescription    desc~=sync      contains
     id=fab_add         testTag / resource-id (suffix)        id~=row_        contains
     class=… class~=…   clickable= scrollable= enabled= checked= selected=  (true/false)
+    text="Total qty=5"      quote a text that itself contains a `word=`
 The first match is used; a selector that hits several DIFFERENT controls is refused instead — name one
 with `--index N`, or `--any` to take the first on purpose. `--expect <sel>` on tap/longpress/type/clear acts only if that selector is on screen.
 `--in <sel>` on tap/longpress/find/assert looks only inside the item that selector names.
@@ -23,6 +24,8 @@ with `--index N`, or `--any` to take the first on purpose. `--expect <sel>` on t
     ui.py hide-keyboard            # BACK only if the keyboard is showing
     ui.py rotate 1                 # and reads the rotation back from the window manager
     ui.py size tablet              # resizable emulator: phone | unfolded | tablet, read back too
+    ui.py rotate auto              # when done: the lock off, auto-rotate on again
+    ui.py fontscale 2.0            # and `reset`: what was there before; `night on|off|reset` too
     ui.py demo on                  # frozen status bar, so two screenshots are comparable
     ui.py db main "select id, title, syncStatus from items"   # secret-looking columns come out <hidden>
     ui.py files                    # every file the app keeps, with sizes: where its stores really are
@@ -177,7 +180,7 @@ DEVICE_TMP = "/data/local/tmp"
 # serials. Commands that change device-wide settings or clear shared buffers refuse on them unless
 # --allow-device-change: the harness used to assume every test device was disposable (measured).
 MANAGED = set(config_list(CONFIG.get("managedDevices"), "managedDevices"))
-DEVICE_CHANGING = ("rotate", "size", "demo", "clear-crashes")
+DEVICE_CHANGING = ("rotate", "size", "demo", "fontscale", "night", "clear-crashes")
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 
@@ -220,7 +223,8 @@ def require_device():
     try:
         res = subprocess.run([ADB, "get-state"], capture_output=True, timeout=20)
     except subprocess.TimeoutExpired:
-        raise SystemExit("adb get-state did not answer in 20s — is the adb server stuck? (`adb kill-server`, then `adb devices`)")
+        raise SystemExit("adb get-state did not answer in 20s — the adb server may be stuck. Do NOT run `adb kill-server`: "
+                         "it cuts every other campaign and device on this computer. Ask the human (SKILL.md R2, stop 3).")
     if res.returncode == 0 and b"device" in res.stdout:
         # A work or personal phone plugged into the same machine answers too, and with a single
         # device attached adb picks it without being asked. A listed `devices` is the allow-list.
@@ -332,9 +336,9 @@ class Node:
                                          ("•", self.selected), ("×", not self.enabled)) if on)
         parts = []
         if self.text:
-            parts.append(f'text="{self.text[:70]}"')
+            parts.append(f'text="{one_line(self.text)}"')
         if self.desc:
-            parts.append(f'desc="{self.desc[:70]}"')
+            parts.append(f'desc="{one_line(self.desc)}"')
         if self.rid:
             parts.append(f"id={self.rid.split('/')[-1]}")
         if self.checkable:
@@ -347,17 +351,30 @@ class Node:
                         yield x.label()
                     yield from labels(x.children)
             own = next(labels(self.children), "")
-            beside = own or next((x.label() for x in (self.parent.children if self.parent else []) if x is not self and x.label()), "")
+            beside = own or next((x.label() for x in (self.parent.children if self.parent else [])
+                                  if x is not self and x.label() and same_row(x, self)), "")
             # A label from BESIDE it is not its name: two unlabeled checkboxes both printed `off ("item one")`,
-            # which reads as the app naming them so (measured). Say whose label it is.
+            # which reads as the app naming them so (measured). Say whose label it is — and only one on its own
+            # row: with every row's children under one parent, each switch was given the first row's label.
             if self.text or self.desc or not beside:
                 said = ""
             elif own:
-                said = f' ("{own[:40]}")'
+                said = f' ("{one_line(own)}")'
             else:
-                said = f' (no label; beside "{beside[:40]}")'
+                said = f' (no label; beside "{one_line(beside)}")'
             parts.append(f"{'ON' if self.checked else 'off'}" + said)
         return f"{'  ' * min(self.depth, 12)}{flags:<3} {' '.join(parts) or self.cls.split('.')[-1]}  [{self.x1},{self.y1}][{self.x2},{self.y2}]"
+
+
+def same_row(a, b):
+    """Is the middle of one level with the other?"""
+    return a.y1 <= b.center[1] < a.y2 or b.y1 <= a.center[1] < b.y2
+
+
+def one_line(s):
+    """A text as printed: whole — cut at 70 characters it read as the app cutting it, and a sweep that
+    greps `dump` missed what came after — and on one line, so that one node stays one line."""
+    return s.replace("\r", "\\r").replace("\n", "\\n")
 
 
 SYSTEM_UI_PKGS = ("com.android.systemui",)
@@ -414,45 +431,67 @@ def dump(retries=4, windows=False):
     raise SystemExit(f"uiautomator dump did not answer: {last}")
 
 
+SELECTOR_FIELDS = ("text", "desc", "id", "class")
+SELECTOR_FLAGS = ("clickable", "scrollable", "enabled", "checked", "selected")
+# One condition: key, operator, and a value that runs to the next condition — or to its closing quote.
+CONDITION_RE = re.compile(r'(\w+)(~?=)(\s*"(.*?)"|.*?)\s*(?=\s\w+~?=|$)', re.S)
+
+
 def parse_selector(sel):
-    conds = []
-    # "text=Add list clickable=true" → two conditions; a value may contain spaces.
-    for tok in re.split(r"\s+(?=\w+~?=)", sel.strip()):
-        m = re.match(r"(\w+)(~?=)(.*)", tok, re.S)
-        if not m:
-            raise SystemExit(f"malformed selector: {tok!r}")
-        key, op, val = m.groups()
-        conds.append((key, op, val.strip().strip('"')))
-    if not conds:
+    """
+    [(key, operator, readings)], checked here, before the screen is read: a key or a value that could
+    never match made every `--absent` and `--gone` pass, and was refused only when some node happened to
+    match the conditions before it (measured).
+    """
+    conds, rest = [], sel.strip()
+    if not rest:
         raise SystemExit(f"selector has no conditions: {sel!r}")
+    while rest:
+        # "text=Add list clickable=true" → two conditions; a value may contain spaces.
+        m = CONDITION_RE.match(rest)
+        if not m:
+            raise SystemExit(f"malformed selector: {rest!r}")
+        key, op, val, unquoted = m.groups()
+        if key not in SELECTOR_FIELDS + SELECTOR_FLAGS:
+            raise SystemExit(f"unknown selector key: {key} (in {sel!r}). If it is part of the text, quote the whole "
+                             "text: text=\"Total qty=5\"")
+        # Quotes around the whole value may delimit it or be on the screen: either reading matches. A quote at
+        # one end only is the text's own — stripping it called `Delete "QA_Item1"` absent while it showed.
+        readings = {val.strip()} if unquoted is None else {val.strip(), unquoted}
+        # `dump` prints a line break as \n (see one_line), and that is what gets pasted here.
+        readings |= {v.replace("\\r", "\r").replace("\\n", "\n") for v in readings}
+        if key in SELECTOR_FLAGS:
+            readings = {v.lower() for v in readings} & {"true", "false"}
+            if op != "=" or not readings:
+                raise SystemExit(f"{key} takes =true or =false, not {op}{val.strip()}")
+        conds.append((key, op, readings))
+        rest = rest[m.end():].strip()
     return conds
 
 
 def matches(n, conds):
-    for key, op, val in conds:
-        field = {"text": n.text, "desc": n.desc, "id": n.rid, "class": n.cls}.get(key)
-        if key in ("clickable", "scrollable", "enabled", "checked", "selected"):
-            if str(getattr(n, key)).lower() != val.lower():
+    for key, op, readings in conds:
+        if key in SELECTOR_FLAGS:
+            if str(getattr(n, key)).lower() not in readings:
                 return False
             continue
-        if field is None:
-            raise SystemExit(f"unknown selector key: {key}")
+        field = {"text": n.text, "desc": n.desc, "id": n.rid, "class": n.cls}[key]
         if key == "id" and op == "=":
             # The part after the slash, or the whole resource-id: `id=com.x:id/title` matched nothing
             # before, although that is what the dump prints (audit).
-            if field != val and field.split("/")[-1] != val:
+            if field not in readings and field.split("/")[-1] not in readings:
                 return False
         elif op == "=":
-            if field != val:
+            if field not in readings:
                 return False
-        elif val.lower() not in field.lower():
+        elif not any(val.lower() in field.lower() for val in readings):
             return False
     return True
 
 
 def find(sel, nodes=None):
     conds = parse_selector(sel)
-    return [n for n in (nodes or dump()) if matches(n, conds)]
+    return [n for n in (dump() if nodes is None else nodes) if matches(n, conds)]
 
 
 def pick(sel, index=0, nodes=None):
@@ -474,29 +513,108 @@ def clickable_ancestor(n):
 # ── actions ──────────────────────────────────────────────────────────────────────────────────────
 
 
-def ensure_tappable(sel, n, index=0, within=None):
-    """Scrolls the node away from the system bars before tapping it.
+def system_bars(h):
+    """(y below the status bar, y above the gesture bar): between them a tap reaches the app."""
+    return int(h * 0.035), int(h * 0.94)
+
+
+def refuse_under_keyboard(what, x, y):
+    # The dump still lists nodes the keyboard covers: a tap meant for "Create" typed a "g" into a
+    # field, twice (measured). Same for the stylus pill over a nav rail.
+    for x1, y1, x2, y2 in ime_rects():
+        if x1 <= x < x2 and y1 <= y < y2:
+            raise SystemExit(f"refusing: {what} @({x},{y}) is under the keyboard — a touch there types instead. "
+                             "`hide-keyboard` first.")
+
+
+def refuse_no_size(sel, n):
+    # Not seen on a device, only possible: a WebView may list what is below the fold with empty bounds, and
+    # the "centre" of nothing is a corner of the screen.
+    if n.w <= 0 or n.h <= 0:
+        raise SystemExit(f"refusing: {sel!r} has no size ([{n.x1},{n.y1}][{n.x2},{n.y2}]) — it is in the tree but not on "
+                         "the screen. `scroll-to` it first.")
+
+
+def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False):
+    """The match to tap and the control that takes its click — scrolled away from the system bars first,
+    and then both read again.
 
     An element whose centre falls in the gesture bar (bottom) or the status bar (top) gets its tap
     delivered to the SYSTEM, not the app, and the control looks dead. Measured on a real campaign;
     it is indistinguishable from a genuinely dead button. The zones are a fraction of the height,
     which is a guess that has held on every device tried so far.
     """
+    matched = found[index or 0]
+    if len(found) == 1:
+        index = None                   # `--index 0` of one match counted nothing
+    n = clickable_ancestor(matched)
+    refuse_no_size(sel, n)
     w, h = screen_size()
-    bottom_zone, top_zone = int(h * 0.94), int(h * 0.035)
+    top_zone, bottom_zone = system_bars(h)
     _, cy = n.center
     if top_zone < cy < bottom_zone:
-        return n
+        return matched, n
     direction = 1 if cy >= bottom_zone else -1
-    shell("input", "swipe", str(w // 2), str(int(h * 0.6 + 300 * direction)),
-          str(w // 2), str(int(h * 0.6 - 300 * direction)), "250")
+    start = int(h * 0.6 + 300 * direction)
+    # Before the swipe, not after it: with a keyboard up the swipe itself started on the keys.
+    refuse_under_keyboard(shown(n) or sel, *n.center)
+    refuse_under_keyboard(f"the swipe that would clear {shown(n) or sel} of the system bar", w // 2, start)
+    shell("input", "swipe", str(w // 2), str(start), str(w // 2), str(int(h * 0.6 - 300 * direction)), "250")
     time.sleep(0.7)
     # Re-pick INSIDE the same scope: a plain pick after scrolling would take the first match on the
     # whole screen — another card's Delete.
-    found = find_in(sel, within, dump())
-    if len(found) <= index:
+    after = dump()
+    again = find_in(sel, within, after)
+    # A bottom bar stays while the list above it moves: what is still in its place is the same control, whatever
+    # came into the list before it. Only if NOTHING outside a scrollable moved: a web page can scroll without
+    # any node saying so, and then the same place holds another item's.
+    if not in_a_scrollable(matched) and [where(x) for x in after if not in_a_scrollable(x)] == \
+            [where(x) for x in nodes if not in_a_scrollable(x)]:
+        still = next((m for m in again if where(m) == where(matched) and not in_a_scrollable(m)), None)
+        if still is not None:
+            return still, clickable_ancestor(still)
+    if len(again) <= (index or 0):
         raise SystemExit(f"NOT found after scrolling it clear of the system bars: {sel!r}" + (f" in {within!r}" if within else ""))
-    return clickable_ancestor(found[index])
+    # Even so, a place in the list means nothing once rows left or came in: `--index 7` was the next item's
+    # Delete, and the first match was a row that had come in above. The WHOLE tree is compared, because with
+    # rows of one height another item lands on exactly the same bounds.
+    if [where(x) for x in after] != [where(x) for x in nodes]:
+        counted = index is not None and not (within and len(again) == len(found))
+        came_in_above = index is None and direction < 0 and not allow_any and len({id(clickable_ancestor(m)) for m in again}) > 1
+        if counted or came_in_above:
+            raise SystemExit(
+                f"refusing: {sel!r} was under a system bar, and the screen moved to clear it, so which one "
+                f"{'--index ' + str(index) if counted else 'the first match'} is has changed. Nothing was tapped: `dump` again, "
+                "and name the item (`--in`) or its new place."
+            )
+    return again[index or 0], clickable_ancestor(again[index or 0])
+
+
+def in_a_scrollable(n):
+    return any(p.scrollable for p in ancestors(n))
+
+
+def where(n):
+    return n.text, n.desc, n.rid, n.cls, n.x1, n.y1, n.x2, n.y2
+
+
+def press_point(sel, matched, n):
+    """
+    Where to press `n` so that `n` takes it: its centre, unless another control sits there. `tap "text=<title>"`
+    climbed to the card, pressed the card's centre and hit the Delete in the middle of it, printing the
+    title (seen on a made-up tree, not on a device). Then the point is the match's own centre, or the free one nearest the middle.
+    """
+    inner = [c for c in walk_desc(n) if c.clickable]
+    if not any(c.x1 <= n.center[0] < c.x2 and c.y1 <= n.center[1] < c.y2 for c in inner):
+        return n.center
+    top, bottom = system_bars(screen_size()[1])
+    grid = sorted(((i, j) for i in range(1, 8) for j in range(1, 8)), key=lambda p: abs(p[0] - 4) + abs(p[1] - 4))
+    for x, y in [matched.center] + [(n.x1 + n.w * i // 8, n.y1 + n.h * j // 8) for i, j in grid]:
+        if (n.x1 <= x < n.x2 and n.y1 <= y < n.y2 and top < y < bottom
+                and not any(c.x1 <= x < c.x2 and c.y1 <= y < c.y2 for c in inner)):
+            return x, y
+    raise SystemExit(f"refusing: other controls cover {sel!r} ({', '.join(described(c) for c in inner[:3])}), so a tap on it "
+                     "presses one of them. Name the one you mean.")
 
 
 def shown(n):
@@ -558,6 +676,27 @@ def check_expected(expect, nodes=None):
     return nodes
 
 
+class OtherItems(SystemExit):
+    """Every match is inside an item that is not the anchor's: nothing to act on — and, for
+    `assert --absent`, the proof that the anchor's own item has none."""
+
+
+def branch_of(n, scope):
+    """The direct child of `scope` that holds `n` — `n` itself when nothing stands between them."""
+    return next((p for p in ancestors(n) if p.parent is scope), n)
+
+
+def holds_a_twin(branch, anchor, item):
+    """Does `branch` hold the counterpart of `anchor` — the title of ANOTHER item? Same class, same id, and
+    at the same place in its own item: as far in (the rows of a list, the cells of a grid) or as far down.
+    From its top or from its bottom: an item half scrolled out is cut at one end. With no id to go by, both."""
+    def twin(x):
+        across = x.x1 == anchor.x1 or (x.x1 - branch.x1, branch.w) == (anchor.x1 - item.x1, item.w)
+        down = x.y1 - branch.y1 == anchor.y1 - item.y1 or branch.y2 - x.y2 == item.y2 - anchor.y2
+        return x.cls == anchor.cls and x.rid == anchor.rid and ((across or down) if x.rid else (across and down))
+    return any(twin(x) for x in walk_desc(branch))
+
+
 def find_in(sel, within=None, nodes=None):
     """
     `--in <anchor>`: only the matches in the smallest part of the screen that holds both the anchor
@@ -569,7 +708,7 @@ def find_in(sel, within=None, nodes=None):
     shared part is a scrolling list (the anchor's own item has no such control, so the match would be
     another item's), and — in `tap` — when that part still holds several different controls.
     """
-    nodes = nodes or dump()
+    nodes = dump() if nodes is None else nodes
     if not within:
         return find(sel, nodes)
     anchors = find(within, nodes)
@@ -589,11 +728,25 @@ def find_in(sel, within=None, nodes=None):
             break
     if scope is None:
         raise SystemExit(f"NOT found: {sel!r} anywhere around {within!r}")
-    # a list at the scope, or between the anchor and the scope, means the match is in another item
-    if scope.scrollable or any(p.scrollable for p in ancestors(anchors[0]) if scope in ancestors(p)):
-        raise SystemExit(
-            f"{sel!r} is not inside the same item as {within!r}: the nearest one belongs to the list around it, "
-            "so it would be another item's. Refusing."
+    # A list at the scope, or between the anchor and the scope, means the match is in another item. A list is
+    # not always `scrollable`: rows in a LinearLayout, inside a ScrollView or in nothing, gave the Delete of
+    # the row above (measured). What gives those away is another item's title beside the anchor's own item.
+    item = branch_of(anchors[0], scope)
+    others = [c for c in scope.children if c is not item and holds_a_twin(c, anchors[0], item)] \
+        if item is not anchors[0] else []
+    elsewhere = [t for t in inside if t is not scope and branch_of(t, scope) in others]
+    # An id shared by two items makes the scope a list whatever the match sits in (a header, a footer).
+    # Without one the likeness is only a likeness, and it counts when the match is in that very branch.
+    a_list = scope.scrollable or any(p.scrollable for p in ancestors(anchors[0]) if scope in ancestors(p))
+    if a_list or elsewhere or (others and anchors[0].rid):
+        # Only a match inside an item of its own is proven to be another item's: in a flat list the
+        # nearest Delete may well be the anchor's, and two rows that merely look alike may be one card.
+        proven = len(elsewhere) == len(inside) and (a_list or anchors[0].rid)
+        raise (OtherItems if proven else SystemExit)(
+            f"{sel!r} is not inside the same item as {within!r}: the nearest one "
+            + ("belongs to the list around it, so it would be another item's. Refusing." if a_list or anchors[0].rid else
+               "is beside it, in what looks like another item. Refusing. If they are one card, `dump` shows which "
+               "control it is: name that one without --in (its id, or `--index N`).")
         )
     strays = [a for a in anchors[1:] if a is not scope and scope not in ancestors(a)]
     if strays:
@@ -616,7 +769,6 @@ def tap(sel, index=None, long=False, expect=None, within=None, allow_any=False):
     # error message ({"ok":false…}) before the button, and the tap printed a normal line (measured).
     # It used to take the first and warn — which is how "Delete" hits the wrong Delete and the run
     # still reads green. It refuses now: `--index N` names one, `--any` takes the first on purpose.
-    matched = found[index or 0]
     targets, labels = [], []
     for m in found:
         t = clickable_ancestor(m)
@@ -631,18 +783,11 @@ def tap(sel, index=None, long=False, expect=None, within=None, allow_any=False):
                              "Narrow the selector, name one with --index N, or --any to take the first.")
         print(f"note: {sel!r}{where} is {len(targets)} different controls ({listed}) — --any took the first",
               file=sys.stderr)
-    n = clickable_ancestor(matched)
-    n = ensure_tappable(sel, n, index or 0, within)
+    matched, n = ensure_tappable(sel, nodes, found, index, within, allow_any)
+    refuse_no_size(sel, n)
     refuse_a_stand_in(sel, matched, n)
-    x, y = n.center
-    # The dump still lists nodes the keyboard covers: a tap meant for "Create" typed a "g" into a
-    # field, twice (measured). Same for the stylus pill over a nav rail.
-    for x1, y1, x2, y2 in ime_rects():
-        if x1 <= x < x2 and y1 <= y < y2:
-            raise SystemExit(
-                f"refusing: {shown(n) or sel} @({x},{y}) is under the keyboard — a tap there types instead. "
-                "`hide-keyboard` (or `scroll-to`) first."
-            )
+    x, y = press_point(sel, matched, n)
+    refuse_under_keyboard(shown(n) or sel, x, y)
     if long:
         shell("input", "swipe", str(x), str(y), str(x), str(y), "800")
     else:
@@ -676,31 +821,70 @@ def refuse_a_stand_in(sel, matched, n):
         )
 
 
-def find_elsewhere(sel, within=None, quiet=False):
-    """The same selector in the app's other windows (a dropdown, a popup). Says so when it hits."""
+def app_windows():
+    """The nodes of every window of the app, a dropdown or a popup included."""
     if not DEFAULT_PKG and not APP_PKG_PREFIX and not APP_PKGS:
         return []          # without a package we cannot tell the app's windows from anyone else's
-    found = find_in(sel, within, dump(windows=True))
+    return dump(windows=True)
+
+
+def find_elsewhere(sel, within=None, quiet=False, windows=None):
+    """The same selector in the app's other windows (a dropdown, a popup). Says so when it hits."""
+    windows = app_windows() if windows is None else windows
+    found = find_in(sel, within, windows) if windows else []
     if found and not quiet:
         print(f"note: {sel!r} is in another window of the app (a popup or dropdown), not in the focused one",
               file=sys.stderr)
     return found
 
 
-def wait(sel, timeout=15.0, gone=False):
+def app_is_among(nodes, pkg):
+    """Is any of these nodes the app's? `pkg` may come from --pkg, and then it is the one that counts."""
+    if not pkg and not APP_PKG_PREFIX and not APP_PKGS:
+        return True        # nothing configured: whose they are can't be told
+    return any(n.pkg == pkg or (pkg == DEFAULT_PKG and is_app(n.pkg)) for n in nodes)
+
+
+def unproven_without_the_app(sel, nodes):
+    """
+    "Absent" and "gone" are claims about the app's screen. After a crash to the launcher both passed: the
+    text was not there, and neither was the app — a crash recorded as a pass (measured on a stub).
+    """
+    raise SystemExit(
+        f"UNPROVEN: {sel!r} is not on screen, but neither is the app: what shows is "
+        f"{', '.join(sorted({n.pkg for n in nodes if n.pkg})) or 'an empty tree'}. Did it crash? `crashes` says, `launch` "
+        "brings it back; --any-app if leaving it was the point."
+    )
+
+
+def say_whose(sel, found, pkg):
+    if found and not app_is_among(found, pkg):
+        print(f"note: {sel!r} belongs to {found[0].pkg}, not to the app under test", file=sys.stderr)
+
+
+def wait(sel, timeout=15.0, gone=False, pkg=DEFAULT_PKG, any_app=False):
     t0 = time.time()
-    while time.time() - t0 < timeout:
+    while True:                       # look first, then the clock: `--timeout 0` is "now", not "never"
         # The app's other windows count in BOTH directions: `--gone` looked at the focused window only,
         # so an item showing in a dropdown was "gone" at once while `wait` itself still saw it (measured).
-        elsewhere = False
-        present = bool(find(sel))
-        if not present:
-            present = elsewhere = bool(find_elsewhere(sel, quiet=gone))
-        if present != gone:
+        nodes, windows, elsewhere = dump(), [], []
+        found = find(sel, nodes)
+        if not found:
+            windows = app_windows()
+            elsewhere = find_elsewhere(sel, quiet=gone, windows=windows)
+        present = bool(found or elsewhere)
+        # Between two screens the app may be gone for a moment, so that only counts at the deadline.
+        without_app = gone and not present and not any_app and not app_is_among(nodes + windows, pkg)
+        if present != gone and not without_app:
             print(f"{'gone' if gone else 'visible'}: {sel} ({time.time() - t0:.1f}s)")
+            if not any_app:
+                say_whose(sel, found, pkg)
             return True
+        if time.time() - t0 >= timeout:
+            break
         time.sleep(0.7)
-    nodes = dump()
+    if without_app:
+        unproven_without_the_app(sel, nodes)
     visible = [n.label() for n in nodes if n.label()][:25]
     hint = "" if gone else " `wait` doesn't scroll: if it may be below the fold, use `scroll-to`."
     if gone and elsewhere:
@@ -709,11 +893,49 @@ def wait(sel, timeout=15.0, gone=False):
     raise SystemExit(f"TIMEOUT {timeout}s waiting for {sel!r} to {'disappear' if gone else 'appear'}.{hint} What IS there: {visible}")
 
 
+def assert_on_screen(sel, within=None, absent=False, pkg=DEFAULT_PKG, any_app=False):
+    def seen(look, **kw):
+        try:
+            return look(sel, within, **kw)
+        except OtherItems:
+            if not absent:
+                raise
+            return []
+        except SystemExit as e:
+            if not absent or "NOT found:" not in str(e) or str(e).startswith("NOT found: anchor"):
+                raise
+            return []
+    # Same windows as `find`, `tap` and `wait`: `assert` read the focused one only, so an item showing
+    # in a dropdown failed `assert` and PASSED `assert --absent` while `find` printed it (measured).
+    # In another window means present, and the note says so; "absent" is only what no window of the
+    # app holds.
+    nodes, windows, elsewhere = dump(), [], []
+    present = seen(find_in, nodes=nodes)
+    if not present:
+        windows = app_windows()
+        elsewhere = seen(find_elsewhere, windows=windows)
+    if bool(present or elsewhere) == absent:
+        where = " — in another window of the app, not the focused one" if elsewhere else ""
+        raise SystemExit(f"ASSERT FAILED: {sel!r} is {'present' + where if absent else 'absent'}")
+    if not any_app:
+        if absent and not app_is_among(nodes + windows, pkg):
+            unproven_without_the_app(sel, nodes)
+        say_whose(sel, present, pkg)
+    print(f"ok: {sel} {'absent' if absent else 'present'}")
+
+
 def scroll_to(sel, direction="down", max_swipes=12):
     w, h = screen_size()
+    # The scrollable runs on under the keyboard, and a swipe that starts on the keys types or does nothing.
+    keys = ime_rects(h=h)
+    floor = min(y1 for _, y1, _, _ in keys) if is_keyboard(keys, w, h) else h
+    unseen = ""
     for i in range(max_swipes + 1):
         nodes = dump()
         found = find(sel, nodes)
+        if found and all(n.w <= 0 or n.h <= 0 for n in found):
+            unseen = " It is in the tree with no size: listed, but never on the screen."
+        found = [n for n in found if n.w > 0 and n.h > 0]
         if found:
             n = found[0]
             print(f"found after {i} swipes: {n.label()} [{n.x1},{n.y1}][{n.x2},{n.y2}]")
@@ -721,27 +943,50 @@ def scroll_to(sel, direction="down", max_swipes=12):
         scrollables = sorted((n for n in nodes if n.scrollable), key=lambda n: n.w * n.h, reverse=True)
         area = scrollables[0] if scrollables else None
         cx = area.center[0] if area else w // 2
-        top = (area.y1 if area else 0) + (area.h if area else h) // 4
-        bottom = (area.y1 if area else 0) + 3 * (area.h if area else h) // 4
+        y1, y2 = (area.y1, min(area.y2, floor)) if area else (0, floor)
+        if floor < h and y2 - y1 < h // 10:
+            raise SystemExit("the keyboard covers what would be scrolled — `hide-keyboard` first")
+        top, bottom = y1 + (y2 - y1) // 4, y1 + 3 * (y2 - y1) // 4
         a, b = (bottom, top) if direction == "down" else (top, bottom)
         shell("input", "swipe", str(cx), str(a), str(cx), str(b), "350")
         time.sleep(0.6)
-    raise SystemExit(f"NOT found after {max_swipes} swipes ({direction}): {sel!r}")
+    raise SystemExit(f"NOT found after {max_swipes} swipes ({direction}): {sel!r}.{unseen}")
 
 
 def clear_field(sel=None, n=80, expect=None):
-    """Clears a field: tap, jump to the end, delete `n` characters in ONE `input` call
-    (one `input` call per key costs ~1 s each: 40 deletes were half a minute). With no selector, the
-    FOCUSED field — like `type`, which needs none (the asymmetry cost a campaign a round trip)."""
+    """Clears a field: tap, jump to the end, delete what it holds (at least `n` characters) in ONE `input`
+    call (one `input` call per key costs ~1 s each: 40 deletes were half a minute), and READ IT AGAIN. With no
+    selector, the FOCUSED field — like `type`, which needs none (the asymmetry cost a campaign a round trip).
+
+    It used to send 80 deletes and say "cleared": 40 characters of a longer note stayed, and the `type` that
+    followed passed its own check, because its text was in there too."""
     if sel:
         tap(sel, expect=expect)
+        time.sleep(0.4)
     else:
         nodes = check_expected(expect) or dump()
         if not any(x.focused for x in nodes):
             raise SystemExit("no focused field to clear — pass a selector")
-    shell("input", "keyevent", "KEYCODE_MOVE_END")
-    shell("input", "keyevent", *(["KEYCODE_DEL"] * n))
-    print(f"cleared: {sel or 'the focused field'}")
+    name = sel or "the focused field"
+    box = focused_field(dump())
+    for _ in range(3):
+        before = box.text if box is not None else ""
+        # Both ways: MOVE_END is the end of the LINE, and the lines after it survive a DEL. (Not measured on a
+        # device.) 1000 at most, or the command line gets too long for the device's shell.
+        count = max(n, min(len(before), 1000))
+        shell("input", "keyevent", "KEYCODE_MOVE_END", *["KEYCODE_DEL"] * count, *["KEYCODE_FORWARD_DEL"] * count)
+        box = focused_field(dump())
+        left = box.text if box is not None else ""
+        if not left:
+            print(f"cleared: {name}" + ("" if box is not None else " (no focused text field to read it back from)"))
+            return
+        if left == before:
+            # An empty field dumps its HINT as its text, so what deleting does not change is not a leftover.
+            says = f"{len(left)} characters" if box.password else repr(left)
+            print(f"cleared: {name} — it still shows {says}, which deleting does not change: its hint, or a field that "
+                  "refuses deletion")
+            return
+    raise SystemExit(f"NOT cleared: {len(left)} characters are still in {name} after 3 rounds of deleting. `clear` again.")
 
 
 def watch(seconds, sel=None):
@@ -750,9 +995,18 @@ def watch(seconds, sel=None):
     lives ~2 s and one dump takes ~1.5 s: a single read missed "Session expired" as often as not, and was
     reported as "no message at all" twice (measured). With a selector, it stops as soon as that appears.
     """
-    seen, t0, hit = {}, time.time(), False
+    seen, t0, hit, reads, lost, why = {}, time.time(), False, 0, 0, ""
+    require_one_app()                  # its refusal is about the config, not about one read
     while time.time() - t0 < seconds:
-        nodes = dump()
+        reads += 1
+        try:
+            nodes = dump()
+        except SystemExit as e:
+            # A screen that starts animating is too busy to dump for a while. That ended the watch and threw
+            # away every label already seen, `Session expired` among them.
+            lost, why = lost + 1, str(e)
+            time.sleep(0.5)
+            continue
         now = time.time() - t0
         for n in nodes:
             lab = n.text or n.desc
@@ -764,7 +1018,10 @@ def watch(seconds, sel=None):
             hit = True
             break
     for lab, (first, last) in sorted(seen.items(), key=lambda kv: kv[1][0]):
-        print(f"{first:6.1f}s–{last:5.1f}s  {lab[:100]}")
+        print(f"{first:6.1f}s–{last:5.1f}s  {one_line(lab)}")
+    if lost and not hit:
+        raise SystemExit(f"incomplete: {lost} of {reads} reads failed, so a message may have come and gone unseen"
+                         + (f", {sel!r} included" if sel else "") + f". Watch again. The last one said: {why}")
     if sel and not hit:
         # It used to re-check the labels it collected, which cannot answer `id=` or `class=`
         # selectors: `watch --until "id=…"` printed "appeared" and then exited 1 (measured).
@@ -777,18 +1034,52 @@ def matches_label(sel, label):
     return any(matches(fake, [c]) for c in conds if c[0] in ("text", "desc"))
 
 
+def outermost(nodes):
+    """The checkables among `nodes`, each once, without the ones inside another: a row and its own switch are one."""
+    boxes = []
+    for c in nodes:
+        if c.checkable and all(c is not b for b in boxes):
+            boxes.append(c)
+    return [c for c in boxes if not any(p is b for p in ancestors(c) for b in boxes)]
+
+
+def switches_of(n):
+    """
+    (the switches `n` stands for, how many beside it could be its own when none can be told apart).
+
+    The switch can be the label's own row (an ancestor), inside what matched, or beside it — in that order.
+    The first version looked only inside and beside, and missed a whole-row switch (measured). Beside it
+    means on the same row: rows with no node of their own put every switch of the screen beside every
+    label, and the first one answered for all of them.
+    """
+    own = [c for c in [n, *ancestors(n)[:3]] if c.checkable][:1] or outermost(walk_desc(n))
+    if own or n.parent is None:
+        return own, 0
+    beside = outermost(c for s in n.parent.children if s is not n for c in [s, *walk_desc(s)])
+    level = [c for c in beside if same_row(c, n)]
+    if level or len(beside) == 1:
+        return level or beside, 0
+    return [], len(beside)
+
+
 def state(sel, expect=None):
     """On/off of the switch or checkbox a selector names — or of the one beside the label it matches.
     `--expect on|off` makes it a gate: exit 1 when it is the other."""
-    n = pick(sel)
-    # The switch can be the label's own row (an ancestor), inside what matched, or beside it — in that
-    # order. The first version looked only inside and beside, and missed a whole-row switch (measured).
-    candidates = [n, *ancestors(n)[:3], *walk_desc(n)]
-    if n.parent is not None:
-        candidates += [s for s in n.parent.children if s is not n] + [d for s in n.parent.children for d in walk_desc(s)]
-    box = next((c for c in candidates if c.checkable), None)
-    if box is None:
+    nodes = dump()
+    boxes, beside = [], 0
+    for n in find(sel, nodes) or [pick(sel, nodes=nodes)]:
+        mine, others = switches_of(n)
+        boxes, beside = outermost(boxes + mine), max(beside, others)
+    if len(boxes) > 1:
+        # Like `tap`: several different controls is a question. It took the first, and `--expect on` passed.
+        listed = "; ".join(f"{'ON' if b.checked else 'off'} [{b.x1},{b.y1}][{b.x2},{b.y2}]" for b in boxes[:5])
+        raise SystemExit(f"refusing: {sel!r} is {len(boxes)} different switches ({listed}). Narrow the selector to one.")
+    if not boxes and beside:
+        raise SystemExit(f"{sel!r} has {beside} switches beside it, none on its row, so which one is its own can't be "
+                         "told. Name a text level with the switch: `dump` prints it beside each one.")
+    if not boxes:
         raise SystemExit(f"nothing checkable in or beside {sel!r} — not a switch or checkbox, or its state isn't exposed")
+    box = boxes[0]
     print(f"{'ON' if box.checked else 'off'}  ({box.cls.split('.')[-1]} [{box.x1},{box.y1}][{box.x2},{box.y2}])")
     if expect and (expect == "on") != box.checked:
         raise SystemExit(f"expected {'ON' if expect == 'on' else 'off'}: {sel!r} is {'ON' if box.checked else 'off'}")
@@ -874,8 +1165,11 @@ def keyboard_state():
     if vis.group(1) != "true":
         return "none"
     w, h = screen_size()
-    area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in ime_rects(out, h))
-    return "keyboard" if area >= 0.15 * w * h else "small"
+    return "keyboard" if is_keyboard(ime_rects(out, h), w, h) else "small"
+
+
+def is_keyboard(rects, w, h):
+    return sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in rects) >= 0.15 * w * h
 
 
 def ime_rects(out=None, h=None):
@@ -1127,6 +1421,14 @@ def rotate(value):
     it: this depends on the emulator image, not on "resizable"). Now the window manager is polled, an "already
     there" is a success, and a reverted lock is re-issued once before giving up.
     """
+    if value == "auto":
+        # `natural` leaves the screen LOCKED at 0, so the device went back to its owner unable to turn.
+        shell("wm", "user-rotation", "free")
+        put_setting("system", "accelerometer_rotation", "1")
+        if get_setting("system", "accelerometer_rotation") != "1":
+            raise SystemExit("auto-rotate is still off: this device did not take it. Turn it on by hand before giving it back.")
+        print("auto-rotate is on again, and nothing holds the rotation")
+        return
     target = 0 if value == "natural" else int(value)
     before = current_rotation()
     if value == "natural":
@@ -1156,10 +1458,122 @@ def rotate(value):
     )
 
 
+def get_setting(space, key):
+    """The value, or "null" when it was never set."""
+    return shell("settings", "get", space, key).strip()
+
+
+def put_setting(space, key, value):
+    if value == "null":
+        shell("settings", "delete", space, key)
+    else:
+        shell("settings", "put", space, key, value)
+
+
+def get_night():
+    out = shell("cmd", "uimode", "night", check=False, with_stderr=True)
+    m = re.search(r"Night mode: (\w+)", out)
+    if not m:
+        raise SystemExit(f"could not read the dark theme from `cmd uimode night`: {out.strip()!r}")
+    return m.group(1)
+
+
+# What a campaign turns on the whole device: how to read it, how to set it.
+# `fontscale` and `night` have NOT been measured on a device yet, only on the stub. For the font, what is
+# read back is the setting: it proves that it was stored, not that the app drew it. Look at a `shot`.
+DIALS = {
+    "fontscale": (lambda: get_setting("system", "font_scale"), lambda v: put_setting("system", "font_scale", v)),
+    "night": (get_night, lambda v: shell("cmd", "uimode", "night", v, check=False)),
+    "demo": (lambda: get_setting("global", "sysui_demo_allowed"), lambda v: put_setting("global", "sysui_demo_allowed", v)),
+}
+
+
+def originals_path():
+    """Beside the device's claim, but not a claim: `release` reads every .json there as one, and a campaign
+    that stops must not take with it what the device was like."""
+    return os.path.join(LOCK_DIR, device_key(adb("get-serialno").strip()) + ".before")
+
+
+def originals(save=None):
+    path = originals_path()
+    if save is not None:
+        os.makedirs(LOCK_DIR, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump(save, fh)
+        return save
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def turn(name, value):
+    """Set one of DIALS and read it back, remembering what was there the FIRST time — each command is a
+    process of its own, and the second change must not take the first for the original. Returns what it was."""
+    read, write = DIALS[name]
+    now = read()
+    if now == value:
+        return now
+    kept = originals()
+    if kept.get(name, {}).get("set") != now:         # not what we left: somebody chose it since, so it is theirs
+        kept[name] = {"was": now}
+    kept[name]["set"] = value
+    originals(save=kept)                             # before the change, or a failure half way loses it
+    write(value)
+    after = read()
+    if after != value:
+        raise SystemExit(f"{name} did NOT change: asked for {value}, and the device still says {after}.")
+    return now
+
+
+def put_back(name):
+    """What `turn` found the first time, or None when it never changed anything here."""
+    kept = originals()
+    if name not in kept:
+        return None
+    was = kept[name]["was"]
+    read, write = DIALS[name]
+    write(was)
+    after = read()
+    if after != was:
+        raise SystemExit(f"{name} was NOT put back: it was {was}, and the device says {after}.")
+    del kept[name]
+    originals(save=kept)
+    return was
+
+
+def dial(name, value):
+    """`fontscale` and `night`: the contract of `rotate`, plus `reset`."""
+    if value == "reset":
+        was = put_back(name)
+        print(f"{name}: nothing to put back — the harness has not changed it on this device" if was is None
+              else f"{name} is back to {'unset, the default' if was == 'null' else was}")
+        return
+    was = turn(name, value)
+    if was == value:
+        print(f"{name} is already {value}")
+        return
+    time.sleep(1.0)                                  # the activity recreates, as after a rotation
+    print(f"{name}: {'unset' if was == 'null' else was} → {value} (read back). `{name} reset` when done.")
+
+
+def font_scale(value):
+    if value == "reset":
+        return value
+    try:
+        scale = float(value)
+    except ValueError:
+        scale = 0
+    if not 0.5 <= scale <= 2:
+        raise argparse.ArgumentTypeError(f"{value!r} is not `reset` or a scale from 0.5 to 2 (Android's own settings stop at 2)")
+    return str(scale)
+
+
 def demo(on):
     """Freezes the status bar (clock, battery, signal) so two screenshots are comparable."""
     if on:
-        shell("settings", "put", "global", "sysui_demo_allowed", "1")
+        turn("demo", "1")
         for extra in (["enter"], ["clock", "-e", "hhmm", "1200"],
                       ["battery", "-e", "level", "100", "-e", "plugged", "false"],
                       ["network", "-e", "wifi", "show", "-e", "level", "4"],
@@ -1167,6 +1581,7 @@ def demo(on):
             shell("am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", *extra, check=False)
     else:
         shell("am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", "exit", check=False)
+        put_back("demo")               # and the setting that allows it, which `demo on` had turned on
     print(f"demo mode {'ON' if on else 'OFF'}")
 
 
@@ -1201,6 +1616,10 @@ def a11y(min_dp=48):
         in_front = sorted({n.pkg for n in nodes if n.pkg})
         raise SystemExit(f"nothing on screen belongs to {APP_PKG_PREFIX or ' / '.join(APP_PKGS) or DEFAULT_PKG}; in front: {', '.join(in_front) or 'nothing'}")
     clickables = [n for n in app_nodes if n.clickable and n.enabled and n.w > 0 and n.h > 0]
+    if not clickables and not any(n.text or n.desc for n in app_nodes):
+        # And once more: the app is there and exposes nothing — a splash, a map, a game.
+        raise SystemExit(f"UNPROVEN: the app shows {len(app_nodes)} nodes, with no text and no enabled control among them: "
+                         "still loading, or it exposes no accessibility tree (a map, a video, a game). Nothing was checked.")
     for n in clickables:
         clipping = None
         if n.w < px_min - 1 or n.h < px_min - 1:
@@ -1252,7 +1671,7 @@ def a11y(min_dp=48):
                     # (measured): the warning stays, and says what to ask before filing it.
                     issues.append(f"OVERLAP: {described(a)} ↔ {described(b)} ({ix}×{iy}px) — if one floats there on "
                                   "purpose (a card over a map), it's a design question for EYE, not a defect")
-    print(f"a11y: {len(issues)} warnings (density {dens}, screen {w}×{h})")
+    print(f"a11y: {len(issues)} warnings (density {dens}, screen {w}×{h}, {len(clickables)} controls checked)")
     for line in issues:
         print("  " + line)
     for line in notes:
@@ -1494,7 +1913,8 @@ def hide_xml(text):
 
 
 URL_RE = re.compile(r"""[^\s"'<>\\,;{}]*""")               # as far as minified JSON, which has no spaces, goes on after it
-INLINE_KEY_RE = re.compile(r"""\b(?P<key>[A-Za-z_][\w.\-]*)(?P<q>["']?)\s*(?P<sep>[=:])\s*""")
+# A key starts where its run of characters does: from every `-` of one long word, 60 KB took 25 s (measured).
+INLINE_KEY_RE = re.compile(r"""(?<![\w.\-])(?P<key>[\w.\-]+)(?P<q>["']?)\s*(?P<sep>[=:])\s*""")
 # A quoted value, then a hex id with spaces (nfcId=04 a1 b2 c3), then one word. `&` ends a word too: a form
 # body is `grant_type=refresh&refresh_token=abc` on one line. The quote that closes a label (`"Password:","x"`)
 # opens no value.
@@ -2148,9 +2568,9 @@ def main():
     p.add_argument("--pkg", default=DEFAULT_PKG,
                    help="the app to act on; the default is android.package from qa.config.json")
     p.add_argument("--any-app", action="store_true",
-                   help="allow input when another app is in front (a share sheet, a browser)")
+                   help="accept another app in front (a share sheet, a browser), for input and for an absence")
     p.add_argument("--allow-device-change", action="store_true",
-                   help="allow rotate/size/demo/clear-crashes/net changes on a device listed in managedDevices")
+                   help="allow rotate/size/demo/fontscale/night/clear-crashes/net changes on a device listed in managedDevices")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("dump"); s.add_argument("--all", action="store_true", help="include nodes with no text")
     in_help = "only inside the item this selector names (e.g. a card's title); refuses when ambiguous"
@@ -2196,7 +2616,12 @@ def main():
     s = sub.add_parser("open"); s.add_argument("url", help="deep link / VIEW intent, delivered to the app")
     s = sub.add_parser("shot"); s.add_argument("name"); s.add_argument("--dir", default="qa-shots")
     s.add_argument("--overwrite", action="store_true", help="replace a screenshot already saved under that name")
-    s = sub.add_parser("rotate"); s.add_argument("value", choices=["0", "1", "2", "3", "natural"])
+    s = sub.add_parser("rotate"); s.add_argument("value", choices=["0", "1", "2", "3", "natural", "auto"],
+                                               help="0-3 and natural LOCK the screen; auto gives it back: no lock, auto-rotate on")
+    s = sub.add_parser("fontscale", help="the device's font size, read back; `reset` restores what was there")
+    s.add_argument("value", type=font_scale, metavar="0.5-2|reset")
+    s = sub.add_parser("night", help="the device's dark theme, read back; `reset` restores what was there")
+    s.add_argument("value", choices=["on", "off", "reset"])
     s = sub.add_parser("size", help="resizable emulator: phone, unfolded or tablet — read back from the window manager")
     s.add_argument("kind", choices=sorted(SIZES))
     s = sub.add_parser("demo"); s.add_argument("state", choices=["on", "off"])
@@ -2223,7 +2648,7 @@ def main():
         # campaign fell back to raw `adb shell input tap`. SUPPRESS keeps a subcommand's default from
         # overwriting the flag when it was passed up front.
         sub.choices[name].add_argument("--any-app", action="store_true", default=argparse.SUPPRESS,
-                                       help="allow input when another app is in front (a share sheet, a browser)")
+                                       help="accept another app in front (a share sheet, a browser), for input and for an absence")
     a = p.parse_args()
     if CONFIG_PATH is None and a.cmd not in ("avds", "serial", "release"):
         # Before any adb call, so nothing is claimed or driven: without a config there is no package,
@@ -2232,7 +2657,7 @@ def main():
         raise SystemExit(
             f"no qa.config.json found (looked from {os.getcwd()} upwards and in $QA_CONFIG), so `{a.cmd}` would "
             "drive whatever device adb picks, with no package and no allow-list. Copy qa.config.example.json "
-            "into the project and fill it in (SKILL.md §2.1 step 8)."
+            "into the project and fill it in (SKILL.md §2.1 step 5)."
         )
     if CONFIG_PATH and not DEVICES and a.cmd not in ("avds", "serial", "release"):
         print(f"note: no `devices` allow-list in {CONFIG_PATH}: driving whatever adb picks", file=sys.stderr)
@@ -2311,7 +2736,7 @@ def main():
         tap(a.sel, a.index, long=a.cmd == "longpress", expect=a.expect, within=a.within,
             allow_any=a.allow_any)
     elif a.cmd == "wait":
-        wait(a.sel, a.timeout, a.gone)
+        wait(a.sel, a.timeout, a.gone, a.pkg, a.any_app)
     elif a.cmd == "watch":
         watch(a.seconds, a.until)
     elif a.cmd == "log":
@@ -2319,23 +2744,7 @@ def main():
     elif a.cmd == "state":
         state(a.sel, a.expect)
     elif a.cmd == "assert":
-        def seen(look):
-            try:
-                return bool(look(a.sel, a.within))
-            except SystemExit as e:
-                if not a.absent or "NOT found:" not in str(e) or str(e).startswith("NOT found: anchor"):
-                    raise
-                return False
-        # Same windows as `find`, `tap` and `wait`: `assert` read the focused one only, so an item showing
-        # in a dropdown failed `assert` and PASSED `assert --absent` while `find` printed it (measured).
-        # In another window means present, and the note says so; "absent" is only what no window of the
-        # app holds.
-        present = seen(find_in)
-        elsewhere = not present and seen(find_elsewhere)
-        if (present or elsewhere) == a.absent:
-            where = " — in another window of the app, not the focused one" if elsewhere else ""
-            raise SystemExit(f"ASSERT FAILED: {a.sel!r} is {'present' + where if a.absent else 'absent'}")
-        print(f"ok: {a.sel} {'absent' if a.absent else 'present'}")
+        assert_on_screen(a.sel, a.within, a.absent, a.pkg, a.any_app)
     elif a.cmd == "scroll-to":
         scroll_to(a.sel, a.dir, a.max)
     elif a.cmd == "type":
@@ -2414,6 +2823,10 @@ def main():
         screenshot(a.name, a.dir, a.overwrite)
     elif a.cmd == "rotate":
         rotate(a.value)
+    elif a.cmd == "fontscale":
+        dial("fontscale", a.value)
+    elif a.cmd == "night":
+        dial("night", {"on": "yes", "off": "no"}.get(a.value, a.value))
     elif a.cmd == "size":
         resize(a.kind)
     elif a.cmd == "demo":

@@ -14,7 +14,7 @@
     "package": "com.example.myapp.debug",
     "_packagePrefix": "optional. What counts as 'the app' in the accessibility tree and the crash log. Without it, exactly `package`. Prefer a LIST of exact names to count several variants as one app: [\"com.example.myapp\", \"com.example.myapp.debug\"]. A bare prefix string still works, but it is REFUSED when more than one installed package matches it — the vendor's other apps would read as this one's, and a flow driven in one would count as the other's.",
     "secretKeys": ["nfc", "idnummer"],
-    "_secretKeys": "optional: words that are credentials in THIS product — an NFC card id that signs someone in, an employee number. db, file and log hide values whose key contains one.",
+    "_secretKeys": "optional: words that are credentials in THIS product — an NFC card id that signs someone in, an employee number. db, file and log hide values whose key contains one. A word is found anywhere in a name (`idnummer` hides idNummer and id_nummer); one of three letters or fewer only as a whole part of it (`nfc` hides nfcId, not nfccardid).",
     "databases": {
       "main": "main_database.db",
       "other": "other_database.db",
@@ -54,7 +54,7 @@
   },
 
   "managedDevices": ["test-phone"],
-  "_managedDevices": "aliases or serials of devices that are not the campaign's to alter (a managed work phone, someone's own phone): rotate, size, demo, clear-crashes and net.sh on/off/slow/full refuse on them unless --allow-device-change / QA_ALLOW_DEVICE_CHANGE=1.",
+  "_managedDevices": "a list: aliases, serials or `avd:<name>` of devices that are not the campaign's to alter (a managed work phone, someone's own phone): rotate, size, demo, fontscale, night, clear-crashes and net.sh on/off/slow/full refuse on them unless --allow-device-change / QA_ALLOW_DEVICE_CHANGE=1.",
 
   "server": {
     "url": "http://127.0.0.1:8080",

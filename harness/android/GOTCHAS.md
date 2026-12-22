@@ -5,7 +5,7 @@ Every line here is one session someone lost. The rules themselves are in `SKILL.
 Android-specific debris.
 
 - **A test device that isn't disposable** — a managed work phone, someone's own phone — goes in
-  `managedDevices`: `rotate`, `size`, `demo`, `clear-crashes` and `net.sh on/off/slow/full` then refuse
+  `managedDevices`: `rotate`, `size`, `demo`, `fontscale`, `night`, `clear-crashes` and `net.sh on/off/slow/full` then refuse
   on it unless the human agrees (`--allow-device-change`). Never `adb logcat -c` on such a device: it
   clears everyone's log (measured). The harness writes its files to `/data/local/tmp`, which a
   managed phone's USB policy leaves readable where `/sdcard` wasn't.

@@ -51,9 +51,6 @@ FORM_RE = re.compile(r"(?<![^&\s])(?P<key>[^=&\s]+)=(?P<val>[^&\s]*)")
 # base64 value, 240 KB took 11 s (measured).
 QUOTED_RE = re.compile(r"""(?<![\w.\-])(?P<key>[\w.\-]+)\s*[=:]\s*"""
                        r"""(?P<val>\\"(?:\\\\(?:\\.|.)|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'[^']*')""", re.S)
-# The rule for JSON in hide_secrets_in_text takes an object as the value of the key before it, and
-# `{"user":{"password":"…"}}` — a Rails sign-in, GraphQL variables — printed its password (measured).
-JSON_STRING_RE = re.compile(r'"(?P<key>[^"\\]+)"\s*:\s*(?P<val>"(?:[^"\\]|\\.)*")', re.S)
 TAG_RE = re.compile(r"<(?P<key>[\w.:\-]+)(?:\s[^<>]*)?(?<!/)>")
 JSON_OBJECT_RE = re.compile(r'\{(?:"(?:[^"\\]|\\.)*"|[^{}"])*\}')          # one with no object inside
 PAIR_NAME_RE = re.compile(r'"(?:name|key)"\s*:\s*"(?P<key>[^"]*)"')
@@ -98,7 +95,7 @@ def hide_body(text, kind="", boundary=None):
         return ("--" + boundary).join(parts)
     if "urlencoded" in kind or re.fullmatch(r'[^\s{}<>"]+', text):
         text = FORM_RE.sub(hide_keyed, text)
-    text = JSON_STRING_RE.sub(hide_keyed, QUOTED_RE.sub(hide_keyed, hide_tags(text)))
+    text = QUOTED_RE.sub(hide_keyed, hide_tags(text))
     text = JSON_OBJECT_RE.sub(hide_pair, text)
     return hide_secrets_in_text(text)
 

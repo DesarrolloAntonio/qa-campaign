@@ -190,11 +190,13 @@ class NestedSecrets(StoreCase):
 
     def test_four_times_the_text_does_not_take_sixteen_times_as_long(self):
         # Copying the rest of the text at every URL, or reading a nested object again at every level, takes
-        # sixteen times as long for four times the text: 40 KB of `{"name":{…` took 14 s.
+        # sixteen times as long for four times the text: 40 KB of `{"name":{…` took 14 s. Nor may a key be
+        # looked for from every `-` of one long word: 60 KB of `a-a-a-…` took 25 s.
         code = ("import sys, time; sys.path.insert(0, %r); import ui\n"
                 "def cost(text):\n"
                 "    start = time.process_time(); ui.hide_secrets_in_text(text); return time.process_time() - start\n"
-                "for make in (lambda n: '{\"name\":' * 10 * n, lambda n: '{\"u\":\"https://h.example.com/a.png\"},' * 5 * n):\n"
+                "for make in (lambda n: '{\"name\":' * 10 * n, lambda n: '{\"u\":\"https://h.example.com/a.png\"},' * 5 * n,\n"
+                "             lambda n: 'a-' * 10 * n):\n"
                 "    cost(make(50)); print(min(cost(make(2000)) for _ in range(3)) / min(cost(make(500)) for _ in range(3)))\n"
                 % os.path.dirname(UI))
         try:
