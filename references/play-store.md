@@ -57,7 +57,8 @@ installs with the **app signing key**. By default Google creates that second key
 - **Internal app sharing does not serve for this**: it signs every build again with a key of its own
   ([internal app sharing](https://support.google.com/googleplay/android-developer/answer/9844679), checked on 2026-12-22).
 - A service that knows the app by its certificate (Maps, OAuth, Facebook Login) needs the fingerprint of
-  the **app signing key**. With only the local one registered, sign-in works here and fails for everyone
+  the **app signing key**: all three when the app has three, because Android 17 and higher uses other
+  keys than older phones. With only the local one registered, sign-in works here and fails for everyone
   who installs from the store. Drive those features in a build that came from the Play Store.
 
 ## Sweep S3 when there is no reference
@@ -68,7 +69,7 @@ should meet". They say what any Android app has, not what *this* product is miss
 "is there a reference?" stays in the queue.
 
 Take the ids from the page, not from memory (`State_Preservation`, `Graceful_Degradation`, `Back_Gesture_Nav`…).
-Each has its own test there (`T-…`). Every id gets one of three answers, and the counts add up to the page's:
+The page has the tests too (`T-…`); some ids share one. Every id gets one of three answers, and the counts add up to the page's:
 
 - **driven**: you ran its test; what you saw, and where the evidence is.
 - **not applicable**, with the reason: no audio, no video, no login.
