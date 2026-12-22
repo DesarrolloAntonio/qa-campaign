@@ -21,6 +21,9 @@ on the allow-list.
     STUB_NC_APP_ERR             what that probe prints when it fails
     STUB_NC_CONTROL             exit code for the control name `run-as` resolves to prove its DNS works
     STUB_HTTP                   the status line the HTTP probe gets back; empty = silence
+    STUB_HTTP_EXIT              exit code of that probe (0)
+    STUB_LOST_AT                adb loses the device at the first command containing this, and for good
+    STUB_PACKAGE_DUMP           what `dumpsys package <pkg>` prints; unset = nothing
     STUB_RUNAS=yes|no           is the app debuggable (`run-as <pkg> id`)
     STUB_EMU                    what the emulator console answers (`OK`, `KO: …`)
     STUB_DENSITY                `wm density` output; empty = unreadable
@@ -83,6 +86,9 @@ def remember(**changes):
     with open(STATE, "w") as fh:
         json.dump(now, fh)
 
+if env("STUB_LOST_AT") and (state().get("lost") or env("STUB_LOST_AT") in " ".join(args)):
+    remember(lost=True)
+    err("error: device offline")
 if not args:
     out("Android Debug Bridge version 1.0.41 (stub)")
 if args[0] == "get-state":
@@ -117,11 +123,14 @@ cmd = " ".join(args[1:])
 WHICH_DUMP = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "which_dump")
 
 if cmd.startswith("command -v nc"):
-    out("/system/bin/nc") if env("STUB_NC", "yes") == "yes" else out("", 1)
+    has = env("STUB_NC", "yes") == "yes"
+    if "echo exit=" in cmd:
+        out("/system/bin/nc\nexit=0" if has else "exit=1")
+    out("/system/bin/nc") if has else out("", 1)
 if "nc -w" in cmd:
     # The harness sends the pipeline and appends `; echo exit=$?` itself, so answer like a shell would.
     if "printf" in cmd:                                   # the HTTP probe
-        out(env("STUB_HTTP", ""))
+        out(env("STUB_HTTP", ""), int(env("STUB_HTTP_EXIT", "0")))
     as_app = cmd.startswith("run-as")
     control = env("QA_CONTROL_HOST", "android.com") in cmd
     if control:                                           # the "does any name resolve here" control
@@ -137,6 +146,8 @@ if "nc -w" in cmd:
     if "echo exit=" in cmd:
         out(f"exit={code}", 0)
     out("", int(code))
+if cmd.startswith("dumpsys package"):
+    out(env("STUB_PACKAGE_DUMP", ""))
 if cmd.startswith("dumpsys connectivity"):
     if env("STUB_VALIDATED", "yes") == "yes":
         out("Active default network: 100\n"
