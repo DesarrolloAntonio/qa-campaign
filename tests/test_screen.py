@@ -370,5 +370,138 @@ class Clearing(Screen):
         self.assertNotIn("QAsecret", r.stdout + r.stderr)
 
 
+TWO_SWITCHES = screen(text("Wi-Fi only", (40, 200, 600, 300)), switch(200, 300, True),
+                      text("Share usage data", (40, 400, 600, 500)), switch(400, 500, False))
+
+
+class WhichSwitch(Screen):
+    """Rows with no node of their own: every label and every switch is a child of the same parent."""
+
+    def test_a_label_answers_for_the_switch_on_its_own_row(self):
+        # It took the first switch of the parent: `--expect on` passed for a switch that is off.
+        r = self.ui(TWO_SWITCHES, "state", "text=Share usage data", "--expect", "on")
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.passes(self.ui(TWO_SWITCHES, "state", "text=Share usage data", "--expect", "off"))
+        self.passes(self.ui(TWO_SWITCHES, "state", "text=Wi-Fi only", "--expect", "on"))
+
+    def test_dump_says_the_label_of_the_same_row(self):
+        r = self.ui(TWO_SWITCHES, "dump")
+        self.assertSaid(r, 'off (no label; beside "Share usage data")')
+        self.assertSaid(r, 'ON (no label; beside "Wi-Fi only")')
+
+    def test_a_selector_that_is_two_different_switches_is_refused(self):
+        xml = screen(text("Sync photos", (40, 200, 600, 300)), switch(200, 300, True),
+                     text("Sync files", (40, 400, 600, 500)), switch(400, 500, False))
+        r = self.ui(xml, "state", "text~=sync", "--expect", "on")
+        self.refuses(r, "2 different switches")
+
+    def test_a_title_above_its_switch_is_not_given_the_wrong_one(self):
+        # Title, description, and a switch centred on both, lower than the title.
+        def setting(y, title, about, on):
+            return text(title, (40, y, 600, y + 50)) + text(about, (40, y + 50, 600, y + 220)) + switch(y + 70, y + 170, on)
+        xml = screen(setting(200, "A", "about a", True), setting(500, "B", "about b", False))
+        r = self.ui(xml, "state", "text=B", "--expect", "on")
+        self.refuses(r, "2 switches beside it, none on its row")
+        self.passes(self.ui(xml, "state", "text=about b", "--expect", "off"))
+
+    def test_dump_names_no_neighbour_when_none_is_on_the_row(self):
+        xml = screen(text("Header", (40, 200, 600, 300)), switch(400, 500, False))
+        self.assertNotIn("Header\")", self.ui(xml, "dump").stdout)
+
+    def test_the_only_switch_beside_a_label_is_still_its_switch(self):
+        xml = screen(n("LinearLayout", (0, 200, 1080, 500), text("Dark theme", (40, 200, 600, 280)), switch(320, 420, True)))
+        self.passes(self.ui(xml, "state", "text=Dark theme", "--expect", "on"))
+
+    def test_a_row_that_is_the_switch_and_holds_another_is_one_switch(self):
+        xml = screen(n("View", (0, 200, 1080, 300), text("Dark theme", (40, 200, 600, 300)), switch(200, 300, True),
+                       checkable="true", checked="true", clickable="true", rid="x:id/row"))
+        for sel in ("text=Dark theme", "id=row"):
+            self.passes(self.ui(xml, "state", sel, "--expect", "on"))
+
+
+def of(pkg, label):
+    return screen(text(label, (0, 0, 200, 200), package=pkg), package=pkg)
+
+
+class AnAppThatIsNotThere(Screen):
+    """Nothing is on a screen the app has left. That is a crash to the launcher, not a pass."""
+
+    def test_absent_is_not_proven_by_a_launcher(self):
+        for args in (("assert", "text=Sync failed", "--absent"), ("wait", "text=Saving", "--gone", "--timeout", "2")):
+            r = self.ui(of(LAUNCHER, "Chrome"), *args, STUB_FRONT=LAUNCHER)
+            self.assertNotEqual(0, r.returncode, r.stdout + r.stderr)
+            self.assertSaid(r, "UNPROVEN")
+            self.assertSaid(r, LAUNCHER)
+
+    def test_nor_by_an_empty_tree(self):
+        r = self.ui("<hierarchy rotation=\"0\"></hierarchy>", "assert", "text=Sync failed", "--absent")
+        self.refuses(r, "UNPROVEN")
+
+    def test_a_permission_dialog_with_the_app_behind_it_is_still_the_app(self):
+        dialog = {"STUB_DUMP_WINDOWS": self.with_dump(screen(text("Home", (0, 0, 300, 100))), "windows.xml")}
+        for args in (("assert", "text=Sync failed", "--absent"), ("wait", "text=Saving", "--gone", "--timeout", "2")):
+            self.passes(self.ui(of("com.android.permissioncontroller", "Allow"), *args, **dialog))
+
+    def test_the_app_named_with_pkg_is_the_app(self):
+        r = self.ui(of("com.other.app", "Hi"), "--pkg", "com.other.app", "assert", "text=Sync failed", "--absent")
+        self.passes(r)
+
+    def test_any_app_says_leaving_was_the_point(self):
+        self.passes(self.ui(of(LAUNCHER, "Chrome"), "assert", "text=Sync failed", "--absent", "--any-app"))
+
+    def test_a_match_in_another_app_is_present_and_says_whose_it_is(self):
+        for args in (("assert", "text=QA App"), ("wait", "text=QA App", "--timeout", "2")):
+            r = self.ui(of(LAUNCHER, "QA App"), *args)
+            self.passes(r)
+            self.assertSaid(r, f"belongs to {LAUNCHER}")
+
+    def test_a_timeout_of_zero_looks_once(self):
+        home = screen(text("Home", (0, 100, 900, 200)))
+        self.passes(self.ui(home, "wait", "text=Home", "--timeout", "0"))
+        r = self.ui(home, "wait", "text=Home", "--gone", "--timeout", "0")
+        self.assertNotIn("Traceback", r.stderr)
+        self.refuses(r, "TIMEOUT")
+
+
+class NothingWasRead(Screen):
+    def test_a_screen_with_nothing_to_check_is_not_clean(self):
+        # A splash, a map, a game: "0 warnings" over a canvas that exposes nothing at all.
+        for child in (n("SurfaceView", FULL), n("ProgressBar", (500, 1100, 580, 1180))):
+            r = self.ui(screen(child), "a11y")
+            self.assertNotEqual(0, r.returncode, r.stdout + r.stderr)
+            self.assertSaid(r, "UNPROVEN")
+
+    def test_a_screen_that_only_shows_a_text_is_checked_and_says_how_much_that_was(self):
+        r = self.ui(screen(text("Nothing here yet", (0, 100, 900, 200))), "a11y")
+        self.passes(r)
+        self.assertSaid(r, "a11y: 0 warnings")
+        self.assertSaid(r, "0 controls checked")
+
+    EXPIRED = screen(text("Session expired", (0, 100, 900, 200)))
+
+    def test_a_watch_that_lost_reads_prints_what_it_saw_and_is_not_complete(self):
+        r = self.ui(self.EXPIRED, "watch", "12", STUB_BUSY_AFTER=2)
+        self.assertSaid(r, "Session expired")
+        self.assertNotEqual(0, r.returncode)
+        self.assertSaid(r, "incomplete")
+        r = self.ui(self.EXPIRED, "watch", "12", "--until", "text=Saved", STUB_BUSY_AFTER=2)
+        self.assertNotEqual(0, r.returncode)
+        self.assertNotIn("never appeared", r.stdout + r.stderr, "nobody was looking all the time")
+
+    def test_a_short_animation_does_not_end_the_watch(self):
+        r = self.ui(self.EXPIRED, "watch", "30", "--until", "text=Session expired", STUB_BUSY=4)
+        self.passes(r)
+        self.assertSaid(r, "appeared: text=Session expired")
+
+    def test_a_message_that_was_not_there_never_appeared(self):
+        self.refuses(self.ui(self.EXPIRED, "watch", "0.1", "--until", "text=Saved"), "never appeared")
+
+    def test_a_watch_still_refuses_a_prefix_that_is_two_apps(self):
+        self.write_config(android={"package": PKG, "packagePrefix": "com.example"})
+        r = self.ui(self.EXPIRED, "watch", "3", STUB_PACKAGES="com.example.app,com.example.other")
+        self.refuses(r, "matches 2 installed packages")
+        self.assertNotIn("Session expired", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

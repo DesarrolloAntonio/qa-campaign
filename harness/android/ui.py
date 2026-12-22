@@ -338,9 +338,11 @@ class Node:
                         yield x.label()
                     yield from labels(x.children)
             own = next(labels(self.children), "")
-            beside = own or next((x.label() for x in (self.parent.children if self.parent else []) if x is not self and x.label()), "")
+            beside = own or next((x.label() for x in (self.parent.children if self.parent else [])
+                                  if x is not self and x.label() and same_row(x, self)), "")
             # A label from BESIDE it is not its name: two unlabeled checkboxes both printed `off ("item one")`,
-            # which reads as the app naming them so (measured). Say whose label it is.
+            # which reads as the app naming them so (measured). Say whose label it is — and only one on its own
+            # row: with every row's children under one parent, each switch was given the first row's label.
             if self.text or self.desc or not beside:
                 said = ""
             elif own:
@@ -349,6 +351,11 @@ class Node:
                 said = f' (no label; beside "{one_line(beside)}")'
             parts.append(f"{'ON' if self.checked else 'off'}" + said)
         return f"{'  ' * min(self.depth, 12)}{flags:<3} {' '.join(parts) or self.cls.split('.')[-1]}  [{self.x1},{self.y1}][{self.x2},{self.y2}]"
+
+
+def same_row(a, b):
+    """Is the middle of one level with the other?"""
+    return a.y1 <= b.center[1] < a.y2 or b.y1 <= a.center[1] < b.y2
 
 
 def one_line(s):
@@ -469,7 +476,7 @@ def matches(n, conds):
 
 def find(sel, nodes=None):
     conds = parse_selector(sel)
-    return [n for n in (nodes or dump()) if matches(n, conds)]
+    return [n for n in (dump() if nodes is None else nodes) if matches(n, conds)]
 
 
 def pick(sel, index=0, nodes=None):
@@ -672,7 +679,7 @@ def find_in(sel, within=None, nodes=None):
     shared part is a scrolling list (the anchor's own item has no such control, so the match would be
     another item's), and — in `tap` — when that part still holds several different controls.
     """
-    nodes = nodes or dump()
+    nodes = dump() if nodes is None else nodes
     if not within:
         return find(sel, nodes)
     anchors = find(within, nodes)
@@ -782,37 +789,107 @@ def refuse_a_stand_in(sel, matched, n):
         )
 
 
-def find_elsewhere(sel, within=None, quiet=False):
-    """The same selector in the app's other windows (a dropdown, a popup). Says so when it hits."""
+def app_windows():
+    """The nodes of every window of the app, a dropdown or a popup included."""
     if not DEFAULT_PKG and not APP_PKG_PREFIX and not APP_PKGS:
         return []          # without a package we cannot tell the app's windows from anyone else's
-    found = find_in(sel, within, dump(windows=True))
+    return dump(windows=True)
+
+
+def find_elsewhere(sel, within=None, quiet=False, windows=None):
+    """The same selector in the app's other windows (a dropdown, a popup). Says so when it hits."""
+    windows = app_windows() if windows is None else windows
+    found = find_in(sel, within, windows) if windows else []
     if found and not quiet:
         print(f"note: {sel!r} is in another window of the app (a popup or dropdown), not in the focused one",
               file=sys.stderr)
     return found
 
 
-def wait(sel, timeout=15.0, gone=False):
+def app_is_among(nodes, pkg):
+    """Is any of these nodes the app's? `pkg` may come from --pkg, and then it is the one that counts."""
+    if not pkg and not APP_PKG_PREFIX and not APP_PKGS:
+        return True        # nothing configured: whose they are can't be told
+    return any(n.pkg == pkg or (pkg == DEFAULT_PKG and is_app(n.pkg)) for n in nodes)
+
+
+def unproven_without_the_app(sel, nodes):
+    """
+    "Absent" and "gone" are claims about the app's screen. After a crash to the launcher both passed: the
+    text was not there, and neither was the app — a crash recorded as a pass (measured on a stub).
+    """
+    raise SystemExit(
+        f"UNPROVEN: {sel!r} is not on screen, but neither is the app: what shows is "
+        f"{', '.join(sorted({n.pkg for n in nodes if n.pkg})) or 'an empty tree'}. Did it crash? `crashes` says, `launch` "
+        "brings it back; --any-app if leaving it was the point."
+    )
+
+
+def say_whose(sel, found, pkg):
+    if found and not app_is_among(found, pkg):
+        print(f"note: {sel!r} belongs to {found[0].pkg}, not to the app under test", file=sys.stderr)
+
+
+def wait(sel, timeout=15.0, gone=False, pkg=DEFAULT_PKG, any_app=False):
     t0 = time.time()
-    while time.time() - t0 < timeout:
+    while True:                       # look first, then the clock: `--timeout 0` is "now", not "never"
         # The app's other windows count in BOTH directions: `--gone` looked at the focused window only,
         # so an item showing in a dropdown was "gone" at once while `wait` itself still saw it (measured).
-        elsewhere = False
-        present = bool(find(sel))
-        if not present:
-            present = elsewhere = bool(find_elsewhere(sel, quiet=gone))
-        if present != gone:
+        nodes, windows, elsewhere = dump(), [], []
+        found = find(sel, nodes)
+        if not found:
+            windows = app_windows()
+            elsewhere = find_elsewhere(sel, quiet=gone, windows=windows)
+        present = bool(found or elsewhere)
+        # Between two screens the app may be gone for a moment, so that only counts at the deadline.
+        without_app = gone and not present and not any_app and not app_is_among(nodes + windows, pkg)
+        if present != gone and not without_app:
             print(f"{'gone' if gone else 'visible'}: {sel} ({time.time() - t0:.1f}s)")
+            if not any_app:
+                say_whose(sel, found, pkg)
             return True
+        if time.time() - t0 >= timeout:
+            break
         time.sleep(0.7)
-    nodes = dump()
+    if without_app:
+        unproven_without_the_app(sel, nodes)
     visible = [n.label() for n in nodes if n.label()][:25]
     hint = "" if gone else " `wait` doesn't scroll: if it may be below the fold, use `scroll-to`."
     if gone and elsewhere:
         hint = (" It is not in the focused window but it IS in another window of the app: a popup or "
                 "dropdown is still showing it.")
     raise SystemExit(f"TIMEOUT {timeout}s waiting for {sel!r} to {'disappear' if gone else 'appear'}.{hint} What IS there: {visible}")
+
+
+def assert_on_screen(sel, within=None, absent=False, pkg=DEFAULT_PKG, any_app=False):
+    def seen(look, **kw):
+        try:
+            return look(sel, within, **kw)
+        except OtherItems:
+            if not absent:
+                raise
+            return []
+        except SystemExit as e:
+            if not absent or "NOT found:" not in str(e) or str(e).startswith("NOT found: anchor"):
+                raise
+            return []
+    # Same windows as `find`, `tap` and `wait`: `assert` read the focused one only, so an item showing
+    # in a dropdown failed `assert` and PASSED `assert --absent` while `find` printed it (measured).
+    # In another window means present, and the note says so; "absent" is only what no window of the
+    # app holds.
+    nodes, windows, elsewhere = dump(), [], []
+    present = seen(find_in, nodes=nodes)
+    if not present:
+        windows = app_windows()
+        elsewhere = seen(find_elsewhere, windows=windows)
+    if bool(present or elsewhere) == absent:
+        where = " — in another window of the app, not the focused one" if elsewhere else ""
+        raise SystemExit(f"ASSERT FAILED: {sel!r} is {'present' + where if absent else 'absent'}")
+    if not any_app:
+        if absent and not app_is_among(nodes + windows, pkg):
+            unproven_without_the_app(sel, nodes)
+        say_whose(sel, present, pkg)
+    print(f"ok: {sel} {'absent' if absent else 'present'}")
 
 
 def scroll_to(sel, direction="down", max_swipes=12):
@@ -886,9 +963,18 @@ def watch(seconds, sel=None):
     lives ~2 s and one dump takes ~1.5 s: a single read missed "Session expired" as often as not, and was
     reported as "no message at all" twice (measured). With a selector, it stops as soon as that appears.
     """
-    seen, t0, hit = {}, time.time(), False
+    seen, t0, hit, reads, lost, why = {}, time.time(), False, 0, 0, ""
+    require_one_app()                  # its refusal is about the config, not about one read
     while time.time() - t0 < seconds:
-        nodes = dump()
+        reads += 1
+        try:
+            nodes = dump()
+        except SystemExit as e:
+            # A screen that starts animating is too busy to dump for a while. That ended the watch and threw
+            # away every label already seen, `Session expired` among them.
+            lost, why = lost + 1, str(e)
+            time.sleep(0.5)
+            continue
         now = time.time() - t0
         for n in nodes:
             lab = n.text or n.desc
@@ -901,6 +987,9 @@ def watch(seconds, sel=None):
             break
     for lab, (first, last) in sorted(seen.items(), key=lambda kv: kv[1][0]):
         print(f"{first:6.1f}s–{last:5.1f}s  {one_line(lab)}")
+    if lost and not hit:
+        raise SystemExit(f"incomplete: {lost} of {reads} reads failed, so a message may have come and gone unseen"
+                         + (f", {sel!r} included" if sel else "") + f". Watch again. The last one said: {why}")
     if sel and not hit:
         # It used to re-check the labels it collected, which cannot answer `id=` or `class=`
         # selectors: `watch --until "id=…"` printed "appeared" and then exited 1 (measured).
@@ -913,18 +1002,52 @@ def matches_label(sel, label):
     return any(matches(fake, [c]) for c in conds if c[0] in ("text", "desc"))
 
 
+def outermost(nodes):
+    """The checkables among `nodes`, each once, without the ones inside another: a row and its own switch are one."""
+    boxes = []
+    for c in nodes:
+        if c.checkable and all(c is not b for b in boxes):
+            boxes.append(c)
+    return [c for c in boxes if not any(p is b for p in ancestors(c) for b in boxes)]
+
+
+def switches_of(n):
+    """
+    (the switches `n` stands for, how many beside it could be its own when none can be told apart).
+
+    The switch can be the label's own row (an ancestor), inside what matched, or beside it — in that order.
+    The first version looked only inside and beside, and missed a whole-row switch (measured). Beside it
+    means on the same row: rows with no node of their own put every switch of the screen beside every
+    label, and the first one answered for all of them.
+    """
+    own = [c for c in [n, *ancestors(n)[:3]] if c.checkable][:1] or outermost(walk_desc(n))
+    if own or n.parent is None:
+        return own, 0
+    beside = outermost(c for s in n.parent.children if s is not n for c in [s, *walk_desc(s)])
+    level = [c for c in beside if same_row(c, n)]
+    if level or len(beside) == 1:
+        return level or beside, 0
+    return [], len(beside)
+
+
 def state(sel, expect=None):
     """On/off of the switch or checkbox a selector names — or of the one beside the label it matches.
     `--expect on|off` makes it a gate: exit 1 when it is the other."""
-    n = pick(sel)
-    # The switch can be the label's own row (an ancestor), inside what matched, or beside it — in that
-    # order. The first version looked only inside and beside, and missed a whole-row switch (measured).
-    candidates = [n, *ancestors(n)[:3], *walk_desc(n)]
-    if n.parent is not None:
-        candidates += [s for s in n.parent.children if s is not n] + [d for s in n.parent.children for d in walk_desc(s)]
-    box = next((c for c in candidates if c.checkable), None)
-    if box is None:
+    nodes = dump()
+    boxes, beside = [], 0
+    for n in find(sel, nodes) or [pick(sel, nodes=nodes)]:
+        mine, others = switches_of(n)
+        boxes, beside = outermost(boxes + mine), max(beside, others)
+    if len(boxes) > 1:
+        # Like `tap`: several different controls is a question. It took the first, and `--expect on` passed.
+        listed = "; ".join(f"{'ON' if b.checked else 'off'} [{b.x1},{b.y1}][{b.x2},{b.y2}]" for b in boxes[:5])
+        raise SystemExit(f"refusing: {sel!r} is {len(boxes)} different switches ({listed}). Narrow the selector to one.")
+    if not boxes and beside:
+        raise SystemExit(f"{sel!r} has {beside} switches beside it, none on its row, so which one is its own can't be "
+                         "told. Name a text level with the switch: `dump` prints it beside each one.")
+    if not boxes:
         raise SystemExit(f"nothing checkable in or beside {sel!r} — not a switch or checkbox, or its state isn't exposed")
+    box = boxes[0]
     print(f"{'ON' if box.checked else 'off'}  ({box.cls.split('.')[-1]} [{box.x1},{box.y1}][{box.x2},{box.y2}])")
     if expect and (expect == "on") != box.checked:
         raise SystemExit(f"expected {'ON' if expect == 'on' else 'off'}: {sel!r} is {'ON' if box.checked else 'off'}")
@@ -1308,6 +1431,10 @@ def a11y(min_dp=48):
         in_front = sorted({n.pkg for n in nodes if n.pkg})
         raise SystemExit(f"nothing on screen belongs to {APP_PKG_PREFIX or ' / '.join(APP_PKGS) or DEFAULT_PKG}; in front: {', '.join(in_front) or 'nothing'}")
     clickables = [n for n in app_nodes if n.clickable and n.enabled and n.w > 0 and n.h > 0]
+    if not clickables and not any(n.text or n.desc for n in app_nodes):
+        # And once more: the app is there and exposes nothing — a splash, a map, a game.
+        raise SystemExit(f"UNPROVEN: the app shows {len(app_nodes)} nodes, with no text and no enabled control among them: "
+                         "still loading, or it exposes no accessibility tree (a map, a video, a game). Nothing was checked.")
     for n in clickables:
         clipping = None
         if n.w < px_min - 1 or n.h < px_min - 1:
@@ -1359,7 +1486,7 @@ def a11y(min_dp=48):
                     # (measured): the warning stays, and says what to ask before filing it.
                     issues.append(f"OVERLAP: {described(a)} ↔ {described(b)} ({ix}×{iy}px) — if one floats there on "
                                   "purpose (a card over a map), it's a design question for EYE, not a defect")
-    print(f"a11y: {len(issues)} warnings (density {dens}, screen {w}×{h})")
+    print(f"a11y: {len(issues)} warnings (density {dens}, screen {w}×{h}, {len(clickables)} controls checked)")
     for line in issues:
         print("  " + line)
     for line in notes:
@@ -2187,7 +2314,7 @@ def main():
         tap(a.sel, a.index, long=a.cmd == "longpress", expect=a.expect, within=a.within,
             allow_any=a.allow_any)
     elif a.cmd == "wait":
-        wait(a.sel, a.timeout, a.gone)
+        wait(a.sel, a.timeout, a.gone, a.pkg, a.any_app)
     elif a.cmd == "watch":
         watch(a.seconds, a.until)
     elif a.cmd == "log":
@@ -2195,27 +2322,7 @@ def main():
     elif a.cmd == "state":
         state(a.sel, a.expect)
     elif a.cmd == "assert":
-        def seen(look):
-            try:
-                return bool(look(a.sel, a.within))
-            except OtherItems:
-                if not a.absent:
-                    raise
-                return False
-            except SystemExit as e:
-                if not a.absent or "NOT found:" not in str(e) or str(e).startswith("NOT found: anchor"):
-                    raise
-                return False
-        # Same windows as `find`, `tap` and `wait`: `assert` read the focused one only, so an item showing
-        # in a dropdown failed `assert` and PASSED `assert --absent` while `find` printed it (measured).
-        # In another window means present, and the note says so; "absent" is only what no window of the
-        # app holds.
-        present = seen(find_in)
-        elsewhere = not present and seen(find_elsewhere)
-        if (present or elsewhere) == a.absent:
-            where = " — in another window of the app, not the focused one" if elsewhere else ""
-            raise SystemExit(f"ASSERT FAILED: {a.sel!r} is {'present' + where if a.absent else 'absent'}")
-        print(f"ok: {a.sel} {'absent' if a.absent else 'present'}")
+        assert_on_screen(a.sel, a.within, a.absent, a.pkg, a.any_app)
     elif a.cmd == "scroll-to":
         scroll_to(a.sel, a.dir, a.max)
     elif a.cmd == "type":
