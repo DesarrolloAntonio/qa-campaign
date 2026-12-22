@@ -47,8 +47,9 @@ from ui import HIDDEN, hide_secrets_in_text, looks_secret   # noqa: E402  — on
 
 FORM_RE = re.compile(r"(?<![^&\s])(?P<key>[^=&\s]+)=(?P<val>[^&\s]*)")
 # `password:"…"` in a GraphQL query — with every quote escaped when the query travels inside JSON — and
-# `password='…'` in an XML tag.
-QUOTED_RE = re.compile(r"""(?P<key>\b[A-Za-z][\w.\-]*)\s*[=:]\s*"""
+# `password='…'` in an XML tag. A key starts where its run of characters does: from every `-` of a long
+# base64 value, 240 KB took 11 s (measured).
+QUOTED_RE = re.compile(r"""(?<![\w.\-])(?P<key>[\w.\-]+)\s*[=:]\s*"""
                        r"""(?P<val>\\"(?:\\\\(?:\\.|.)|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'[^']*')""", re.S)
 TAG_RE = re.compile(r"<(?P<key>[\w.:\-]+)(?:\s[^<>]*)?(?<!/)>")
 JSON_OBJECT_RE = re.compile(r'\{(?:"(?:[^"\\]|\\.)*"|[^{}"])*\}')          # one with no object inside

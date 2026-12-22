@@ -1,4 +1,5 @@
 """fake_server.py's contract: it answers like a server, and it never prints a credential back."""
+import base64
 import http.client
 import json
 import os
@@ -177,6 +178,17 @@ class FakeServer(Case):
                 self.assertNotIn("hunter2", line)
                 self.assertIn("ana", line, "what is not a secret is what the report is for")
                 self.assertIn("77", line)
+
+    def test_a_photo_in_the_body_does_not_hold_the_answer_back(self):
+        # The request is logged before it is answered: a hiding rule that reads a long base64 value again
+        # from every `-` in it is a timeout to the app, not the status asked for.
+        conn = self.server("--status", "200")
+        photo = base64.urlsafe_b64encode(bytes(i * i % 251 for i in range(400000))).decode()
+        conn.request("POST", "/photo", body=json.dumps({"photo": photo, "password": "hunter2"}))
+        try:
+            self.assertEqual(200, conn.getresponse().status)
+        except socket.timeout:
+            self.fail("no answer in 5 s")
 
     def test_a_password_in_a_query_with_brackets_is_not_printed_back(self):
         conn = self.server("--status", "200")
