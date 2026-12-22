@@ -40,10 +40,22 @@ kept in a file beside this stub, so the next call sees it:
                                 `run-as <pkg> kill -9` when STUB_KILL9=works
     STUB_IME                    the keyboard window; a BACK hides it
     STUB_DUMP_AFTER_BACK        the tree served once a BACK was sent (the sheet went with the keyboard)
+    STUB_DUMP_AFTER_SWIPE       the tree served once a swipe was sent (the list scrolled)
+    STUB_FIELD                  what an editable field holds: served in place of {{FIELD}} in the dump, and
+                                changed by `input text`, DEL, FORWARD_DEL and MOVE_END…
+    STUB_FIELD_KEYS             …which honours only this many deletions per call (keys get lost)
+    STUB_HINT                   what the dump shows as the field's text while it is empty
+    STUB_BUSY=N                 the first N `uiautomator dump` calls fail: the screen is animating
+    STUB_BUSY_AFTER=N           every one after the first N does
+    STUB_NIGHT                  what `cmd uimode night` answers at the start (no)
+    STUB_SETTINGS               JSON of the settings at the start, {"system font_scale": "1.0"}; unset = null
+    STUB_SETTINGS_STUCK=1       `settings put` / `cmd uimode night yes` are accepted and change nothing
     `adb emu resize-display N`  switches `wm size` / `wm density` to preset N (0 phone, 1 unfolded, 2 tablet)
 """
+import html
 import json
 import os
+import shlex
 import sys
 
 args = sys.argv[1:]
@@ -162,6 +174,34 @@ if cmd == "dumpsys window":
     out(f"  mCurrentRotation=ROTATION_{90 * int(state().get('rotation', env('STUB_ROTATION', '0')))}")
 if cmd.startswith("wm user-rotation lock") and env("STUB_ROTATION_STUCK") != "1":
     remember(rotation=int(cmd.split()[-1]))
+if cmd.startswith("wm user-rotation free") and env("STUB_SETTINGS_STUCK") != "1":
+    remember(**{"system accelerometer_rotation": "1"})
+if cmd.startswith("settings "):
+    verb, key = args[2], " ".join(args[3:5])
+    if verb == "get":
+        out(state().get(key) or json.loads(env("STUB_SETTINGS", "{}")).get(key, "null"))
+    if env("STUB_SETTINGS_STUCK") != "1":
+        remember(**{key: args[5] if verb == "put" else "null"})
+if cmd.startswith("cmd uimode night"):
+    if len(args) > 4 and env("STUB_SETTINGS_STUCK") != "1":
+        remember(night=args[4])
+    out("Night mode: " + state().get("night", env("STUB_NIGHT", "no")))
+if cmd.startswith("input swipe"):
+    remember(swiped=True)
+if env("STUB_FIELD") is not None and cmd.startswith("input "):
+    text, at = state().get("field", env("STUB_FIELD")), state().get("cursor", 0)
+    if args[2] == "text":
+        typed = shlex.split(args[3])[0].replace("%s", " ")
+        text, at = text[:at] + typed + text[at:], at + len(typed)
+    left = int(env("STUB_FIELD_KEYS", "100000"))
+    for key in args[3:] if args[2] == "keyevent" else ():
+        if key == "KEYCODE_MOVE_END":
+            at = (text + "\n").index("\n", at)              # the end of the LINE, as on a device
+        elif key == "KEYCODE_DEL" and at and left:
+            text, at, left = text[:at - 1] + text[at:], at - 1, left - 1
+        elif key == "KEYCODE_FORWARD_DEL" and left and at < len(text):
+            text, left = text[:at] + text[at + 1:], left - 1
+    remember(field=text, cursor=at)
 if cmd.startswith("input keyevent KEYCODE_BACK"):
     remember(back=True)
 if cmd.startswith("am kill") and env("STUB_AM_KILL") == "works":
@@ -179,6 +219,10 @@ if cmd.startswith("pm list packages"):
     installed = [p for p in env("STUB_PACKAGES", "com.example.app").split(",") if p.startswith(prefix)]
     out("\n".join(f"package:{p}" for p in installed))
 if cmd.startswith("uiautomator dump"):
+    asked = state().get("dumps", 0) + 1
+    remember(dumps=asked)
+    if asked <= int(env("STUB_BUSY", "0")) or asked > int(env("STUB_BUSY_AFTER", "1000000")):
+        out("ERROR: could not get idle state.")
     if env("STUB_DUMP") and os.path.isfile(env("STUB_DUMP")):
         # The dump and the `cat` that reads it are two adb calls: remember which tree was asked for.
         with open(WHICH_DUMP, "w") as fh:
@@ -189,7 +233,12 @@ if cmd.startswith("cat ") and cmd.endswith("qa_ui.xml"):
     asked = open(WHICH_DUMP).read() if os.path.isfile(WHICH_DUMP) else ""
     if state().get("back") and env("STUB_DUMP_AFTER_BACK"):
         asked = env("STUB_DUMP_AFTER_BACK")
-    out(open(asked or env("STUB_DUMP")).read()) if env("STUB_DUMP") else out("", 1)
+    if state().get("swiped") and env("STUB_DUMP_AFTER_SWIPE"):
+        asked = env("STUB_DUMP_AFTER_SWIPE")
+    if not env("STUB_DUMP"):
+        out("", 1)
+    field = state().get("field", env("STUB_FIELD", "")) or env("STUB_HINT", "")
+    out(open(asked or env("STUB_DUMP")).read().replace("{{FIELD}}", html.escape(field).replace("\n", "&#10;")))
 if cmd.startswith("run-as ") and cmd.endswith(" id"):
     if env("STUB_RUNAS", "yes") == "yes":
         out("uid=10123(u0_a123) gid=10123(u0_a123)")

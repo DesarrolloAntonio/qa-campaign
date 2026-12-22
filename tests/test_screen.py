@@ -1,0 +1,207 @@
+"""ui.py on the screen: which node a command means, and what a gate may call absent, gone, on or clean.
+
+The trees here are the ones that were read wrong. Most come in pairs: the screen where the harness
+answered for another control, and the nearly identical one where it has to keep working.
+"""
+import html
+import os
+import subprocess
+import sys
+import unittest
+
+from harness import Case, PKG, UI
+
+LAUNCHER = "com.google.android.apps.nexuslauncher"
+
+
+def n(cls, bounds, *children, **attrs):
+    """One node: `n("TextView", (0, 0, 100, 50), text="Home")`. A newline in a text survives the XML."""
+    base = {"text": "", "resource-id": "", "class": "android." + ("view." if cls in ("View", "ViewGroup") else "widget.") + cls,
+            "package": PKG, "content-desc": "", "checkable": "false", "checked": "false", "clickable": "false",
+            "enabled": "true", "focused": "false", "scrollable": "false", "password": "false", "selected": "false"}
+    base.update({{"desc": "content-desc", "rid": "resource-id"}.get(k, k): v for k, v in attrs.items()})
+    body = " ".join('%s="%s"' % (k, html.escape(v).replace("\n", "&#10;")) for k, v in base.items())
+    return '<node %s bounds="[%d,%d][%d,%d]">%s</node>' % ((body,) + tuple(bounds) + ("".join(children),))
+
+
+def text(label, bounds, **attrs):
+    return n("TextView", bounds, text=label, **attrs)
+
+
+def delete(y1, y2):
+    return n("ImageButton", (900, y1, 1040, y2), desc="Delete", clickable="true")
+
+
+def switch(y1, y2, on):
+    return n("View", (900, y1, 1040, y2), checkable="true", clickable="true", checked="true" if on else "false")
+
+
+def screen(*children, **attrs):
+    return ("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">"
+            + n("FrameLayout", (0, 0, 1080, 2400), *children, **attrs) + "</hierarchy>")
+
+
+class Screen(Case):
+    def ui(self, xml, *args, **over):
+        return self.run_ui(*args, STUB_DUMP=self.with_dump(xml), **over)
+
+    def passes(self, r):
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+    def refuses(self, r, why):
+        self.assertNotEqual(0, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, why)
+
+    def taps(self):
+        return [c[len("shell input tap "):] for c in self.adb_calls() if c.startswith("shell input tap")]
+
+    def swipes(self):
+        return [c for c in self.adb_calls() if c.startswith("shell input swipe")]
+
+
+QUOTED = screen(text('Delete "QA_Item1"', (40, 200, 600, 300)), text('"QA_Q"', (40, 400, 600, 500)),
+                text("Total qty=5", (40, 600, 600, 700)),
+                n("Button", (40, 800, 600, 900), text="Save", enabled="false", clickable="true"))
+
+
+class WhatASelectorMeans(Screen):
+    def test_a_text_that_ends_with_a_quote_is_not_absent(self):
+        # `.strip('"')` took the quote that belongs to the text, so a dialog on screen was "gone".
+        r = self.ui(QUOTED, "assert", 'text=Delete "QA_Item1"', "--absent")
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+        self.assertSaid(r, "ASSERT FAILED")
+        r = self.ui(QUOTED, "wait", 'text=Delete "QA_Item1"', "--gone", "--timeout", "2")
+        self.assertEqual(1, r.returncode, r.stdout + r.stderr)
+
+    def test_a_text_that_is_all_quoted_is_found_with_its_quotes(self):
+        self.passes(self.ui(QUOTED, "assert", 'text="QA_Q"'))
+
+    def test_quotes_around_a_value_still_only_delimit_it(self):
+        self.passes(self.ui(QUOTED, "assert", 'text="Save" enabled=false'))
+        self.passes(self.ui(QUOTED, "assert", "desc= enabled=false"))      # an empty value, then a condition
+
+    def test_a_text_with_an_equals_sign_is_not_absent_because_it_was_cut_in_two(self):
+        # Read as text='Total' plus a key `qty` that nothing reached: "absent", with the text on screen.
+        r = self.ui(QUOTED, "assert", "text=Total qty=5", "--absent")
+        self.refuses(r, "unknown selector key: qty")
+        self.assertSaid(r, 'text="')
+        self.passes(self.ui(QUOTED, "assert", 'text="Total qty=5"'))
+        self.assertEqual(1, self.ui(QUOTED, "assert", 'text="Total qty=5"', "--absent").returncode)
+
+    def test_a_flag_that_is_neither_true_nor_false_is_refused(self):
+        self.refuses(self.ui(QUOTED, "assert", "text=Save enabled=no", "--absent"), "enabled takes =true or =false")
+        self.passes(self.ui(QUOTED, "assert", "text=Save enabled=true", "--absent"))
+
+    def test_a_mistyped_key_is_refused_whatever_is_on_screen(self):
+        # It was only refused when some node happened to match every condition before it.
+        self.refuses(self.ui(QUOTED, "assert", "text=Nope enbled=false", "--absent"), "unknown selector key: enbled")
+
+
+LONG = "Your session expired. Sign in again to upload the 3 notes that are still pending here.\nTODO placeholder"
+
+
+class WhatDumpPrints(Screen):
+    def test_a_long_text_is_printed_whole_and_on_one_line(self):
+        # Cut at 70 with a closing quote: it read as the app's own text being cut, and a sweep that greps
+        # `dump` for placeholder words never saw what came after.
+        xml = screen(text(LONG, (0, 100, 900, 200)), text("", (0, 300, 900, 400), desc="d" * 90))
+        r = self.ui(xml, "dump")
+        self.passes(r)
+        self.assertSaid(r, LONG.replace("\n", "\\n") + '"')
+        self.assertSaid(r, "d" * 90)
+        self.assertEqual(2, len(r.stdout.splitlines()), "one node, one line")
+
+    def test_watch_prints_a_long_text_whole(self):
+        self.assertSaid(self.ui(screen(text(LONG, (0, 100, 900, 200))), "watch", "0.1"), "TODO placeholder")
+
+
+def row(title, y, deletes=True, rid="", cls="LinearLayout"):
+    return n(cls, (0, y, 1080, y + 300), text(title, (40, y + 40, 500, y + 100), rid=rid),
+             *([delete(y + 80, y + 220)] if deletes else []))
+
+
+def rows(deletes2=False, **kw):
+    return row("QA_Item1", 200, **kw) + row("QA_Item2", 500, deletes=deletes2, **kw)
+
+
+FULL = (0, 0, 1080, 2400)
+LISTS = {
+    "a ScrollView": lambda r: screen(n("ScrollView", FULL, n("LinearLayout", FULL, r), scrollable="true")),
+    "a plain container": lambda r: screen(n("LinearLayout", FULL, r)),
+    "a ScrollView with a header": lambda r: screen(n("ScrollView", FULL, n(
+        "LinearLayout", FULL, text("Header", (0, 0, 400, 100)), n("LinearLayout", (0, 200, 1080, 800), r)), scrollable="true")),
+    "a RecyclerView": lambda r: screen(n("RecyclerView", FULL, r, scrollable="true")),
+}
+IN = ("--in", "text=QA_Item2")
+
+
+class InsideOneItem(Screen):
+    """`--in` answers for the item it names, or not at all."""
+
+    def test_the_neighbours_control_is_never_taken_whatever_the_list_is_made_of(self):
+        # Only a RecyclerView was recognised as a list: in the others QA_Item1's Delete was tapped.
+        for rid in ("", PKG + ":id/title"):
+            for name, build in LISTS.items():
+                r = self.ui(build(rows(rid=rid)), "tap", "desc=Delete", *IN)
+                self.assertEqual([], self.taps(), f"{name}, id={rid!r}: another item's Delete was tapped")
+                self.refuses(r, "is not inside the same item as")
+
+    def test_the_items_own_control_is_still_taken(self):
+        for name, build in LISTS.items():
+            open(self.log, "w").close()
+            self.passes(self.ui(build(rows(deletes2=True)), "tap", "desc=Delete", *IN))
+            self.assertEqual(["970 650"], self.taps(), name)
+
+    def test_a_row_cut_by_the_top_of_the_screen_is_still_another_item(self):
+        # Visible bounds: the first row starts at 0, so its title is nearer its top than QA_Item2's is.
+        cut = n("LinearLayout", (0, 0, 1080, 260), text("QA_Item1", (40, 0, 500, 60)), delete(40, 180))
+        r = self.ui(LISTS["a plain container"](cut + row("QA_Item2", 260, deletes=False)), "tap", "desc=Delete", *IN)
+        self.refuses(r, "is not inside the same item as")
+        self.assertNoInput()
+
+    def test_a_control_of_the_list_itself_is_not_the_items(self):
+        # QA_Item1 has no Delete either: the one there is belongs to the header, beside the items.
+        header = n("LinearLayout", (0, 0, 1080, 200), text("Header", (40, 20, 500, 180)), delete(20, 180))
+        items = rows(rid=PKG + ":id/title").replace("Delete", "Other")
+        r = self.ui(LISTS["a plain container"](header + items), "tap", "desc=Delete", *IN)
+        self.refuses(r, "is not inside the same item as")
+        self.assertNoInput()
+
+    def test_a_screen_about_one_record_is_not_a_list(self):
+        xml = screen(n("ScrollView", FULL, n("LinearLayout", FULL, text("QA_Item2", (0, 0, 400, 100)), delete(0, 140)),
+                       scrollable="true"))
+        self.passes(self.ui(xml, "tap", "desc=Delete", *IN))
+        self.assertEqual(["970 70"], self.taps())
+        self.assertEqual(1, self.ui(xml, "assert", "desc=Delete", *IN, "--absent").returncode)
+
+    def test_a_card_with_its_title_and_its_buttons_in_two_rows_is_one_item(self):
+        xml = screen(n("LinearLayout", (0, 200, 1080, 600),
+                       n("LinearLayout", (0, 200, 1080, 300), text("QA_Item2", (40, 220, 500, 280))),
+                       n("LinearLayout", (0, 300, 1080, 440), text("3 notes", (40, 330, 500, 390)), delete(300, 440))))
+        self.passes(self.ui(xml, "tap", "desc=Delete", *IN))
+        self.assertEqual(["970 370"], self.taps())
+
+    def test_a_control_only_other_items_have_is_absent_from_this_one(self):
+        # The refusal to tap it failed the assert too, so the answer depended on the OTHER rows.
+        for name, build in LISTS.items():
+            r = self.ui(build(rows()), "assert", "desc=Delete", *IN, "--absent")
+            self.assertEqual(0, r.returncode, name + "\n" + r.stdout + r.stderr)
+            r = self.ui(build(rows(deletes2=True)), "assert", "desc=Delete", *IN, "--absent")
+            self.assertEqual(1, r.returncode, name + ": it has one\n" + r.stdout + r.stderr)
+
+    def test_a_flat_list_cannot_prove_a_control_absent(self):
+        # No node holds the item, so nothing says whose Delete it is — and here QA_Item2 HAS one.
+        flat = text("QA_Item1", (40, 240, 500, 300)) + delete(200, 340) + text("QA_Item2", (40, 540, 500, 600)) + delete(500, 640)
+
+        def half(title, y, buttons):
+            return (n("View", (0, y, 880, y + 140), text(title, (40, y + 40, 500, y + 100)), clickable="true") + delete(*buttons))
+        beside = half("QA_Item1", 200, (200, 340)) + half("QA_Item2", 500, (500, 640))
+        below = half("QA_Item1", 200, (340, 480)) + half("QA_Item2", 500, (640, 780))
+        for name, items in (("flat", flat), ("title and button", beside), ("title over button", below)):
+            r = self.ui(screen(n("View", FULL, items, scrollable="true")), "assert", "desc=Delete", *IN, "--absent")
+            self.refuses(r, "is not inside the same item as")
+            self.assertNotIn("ok:", r.stdout, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

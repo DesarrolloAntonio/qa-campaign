@@ -10,6 +10,7 @@ Selectors (space-separated, ALL must match):
     desc=Settings      contentDescription    desc~=sync      contains
     id=fab_add         testTag / resource-id (suffix)        id~=row_        contains
     class=… class~=…   clickable= scrollable= enabled= checked= selected=  (true/false)
+    text="Total qty=5"      quote a text that itself contains a `word=`
 The first match is used; a selector that hits several DIFFERENT controls is refused instead — name one
 with `--index N`, or `--any` to take the first on purpose. `--expect <sel>` on tap/longpress/type/clear acts only if that selector is on screen.
 `--in <sel>` on tap/longpress/find/assert looks only inside the item that selector names.
@@ -322,9 +323,9 @@ class Node:
                                          ("•", self.selected), ("×", not self.enabled)) if on)
         parts = []
         if self.text:
-            parts.append(f'text="{self.text[:70]}"')
+            parts.append(f'text="{one_line(self.text)}"')
         if self.desc:
-            parts.append(f'desc="{self.desc[:70]}"')
+            parts.append(f'desc="{one_line(self.desc)}"')
         if self.rid:
             parts.append(f"id={self.rid.split('/')[-1]}")
         if self.checkable:
@@ -343,11 +344,17 @@ class Node:
             if self.text or self.desc or not beside:
                 said = ""
             elif own:
-                said = f' ("{own[:40]}")'
+                said = f' ("{one_line(own)}")'
             else:
-                said = f' (no label; beside "{beside[:40]}")'
+                said = f' (no label; beside "{one_line(beside)}")'
             parts.append(f"{'ON' if self.checked else 'off'}" + said)
         return f"{'  ' * min(self.depth, 12)}{flags:<3} {' '.join(parts) or self.cls.split('.')[-1]}  [{self.x1},{self.y1}][{self.x2},{self.y2}]"
+
+
+def one_line(s):
+    """A text as printed: whole — cut at 70 characters it read as the app cutting it, and a sweep that
+    greps `dump` missed what came after — and on one line, so that one node stays one line."""
+    return s.replace("\r", "\\r").replace("\n", "\\n")
 
 
 SYSTEM_UI_PKGS = ("com.android.systemui",)
@@ -404,38 +411,58 @@ def dump(retries=4, windows=False):
     raise SystemExit(f"uiautomator dump did not answer: {last}")
 
 
+SELECTOR_FIELDS = ("text", "desc", "id", "class")
+SELECTOR_FLAGS = ("clickable", "scrollable", "enabled", "checked", "selected")
+# One condition: key, operator, and a value that runs to the next condition — or to its closing quote.
+CONDITION_RE = re.compile(r'(\w+)(~?=)(\s*"(.*?)"|.*?)\s*(?=\s\w+~?=|$)', re.S)
+
+
 def parse_selector(sel):
-    conds = []
-    # "text=Add list clickable=true" → two conditions; a value may contain spaces.
-    for tok in re.split(r"\s+(?=\w+~?=)", sel.strip()):
-        m = re.match(r"(\w+)(~?=)(.*)", tok, re.S)
-        if not m:
-            raise SystemExit(f"malformed selector: {tok!r}")
-        key, op, val = m.groups()
-        conds.append((key, op, val.strip().strip('"')))
-    if not conds:
+    """
+    [(key, operator, readings)], checked here, before the screen is read: a key or a value that could
+    never match made every `--absent` and `--gone` pass, and was refused only when some node happened to
+    match the conditions before it (measured).
+    """
+    conds, rest = [], sel.strip()
+    if not rest:
         raise SystemExit(f"selector has no conditions: {sel!r}")
+    while rest:
+        # "text=Add list clickable=true" → two conditions; a value may contain spaces.
+        m = CONDITION_RE.match(rest)
+        if not m:
+            raise SystemExit(f"malformed selector: {rest!r}")
+        key, op, val, unquoted = m.groups()
+        if key not in SELECTOR_FIELDS + SELECTOR_FLAGS:
+            raise SystemExit(f"unknown selector key: {key} (in {sel!r}). If it is part of the text, quote the whole "
+                             "text: text=\"Total qty=5\"")
+        # Quotes around the whole value may delimit it or be on the screen: either reading matches. A quote at
+        # one end only is the text's own — stripping it called `Delete "QA_Item1"` absent while it showed.
+        readings = {val.strip()} if unquoted is None else {val.strip(), unquoted}
+        if key in SELECTOR_FLAGS:
+            readings = {v.lower() for v in readings} & {"true", "false"}
+            if op != "=" or not readings:
+                raise SystemExit(f"{key} takes =true or =false, not {op}{val.strip()}")
+        conds.append((key, op, readings))
+        rest = rest[m.end():].strip()
     return conds
 
 
 def matches(n, conds):
-    for key, op, val in conds:
-        field = {"text": n.text, "desc": n.desc, "id": n.rid, "class": n.cls}.get(key)
-        if key in ("clickable", "scrollable", "enabled", "checked", "selected"):
-            if str(getattr(n, key)).lower() != val.lower():
+    for key, op, readings in conds:
+        if key in SELECTOR_FLAGS:
+            if str(getattr(n, key)).lower() not in readings:
                 return False
             continue
-        if field is None:
-            raise SystemExit(f"unknown selector key: {key}")
+        field = {"text": n.text, "desc": n.desc, "id": n.rid, "class": n.cls}[key]
         if key == "id" and op == "=":
             # The part after the slash, or the whole resource-id: `id=com.x:id/title` matched nothing
             # before, although that is what the dump prints (audit).
-            if field != val and field.split("/")[-1] != val:
+            if field not in readings and field.split("/")[-1] not in readings:
                 return False
         elif op == "=":
-            if field != val:
+            if field not in readings:
                 return False
-        elif val.lower() not in field.lower():
+        elif not any(val.lower() in field.lower() for val in readings):
             return False
     return True
 
@@ -548,6 +575,26 @@ def check_expected(expect, nodes=None):
     return nodes
 
 
+class OtherItems(SystemExit):
+    """Every match is inside an item that is not the anchor's: nothing to act on — and, for
+    `assert --absent`, the proof that the anchor's own item has none."""
+
+
+def branch_of(n, scope):
+    """The direct child of `scope` that holds `n` — `n` itself when nothing stands between them."""
+    return next((p for p in ancestors(n) if p.parent is scope), n)
+
+
+def holds_a_twin(branch, anchor, item):
+    """Does `branch` hold the counterpart of `anchor` — the title of ANOTHER item? Same class, same id and
+    same left edge; with no id to go by, also as far from its branch's top, or from its bottom (an item
+    half scrolled out is cut at one end), as the anchor is from its own item's."""
+    return any(
+        x.cls == anchor.cls and x.rid == anchor.rid and x.x1 == anchor.x1
+        and (x.rid or x.y1 - branch.y1 == anchor.y1 - item.y1 or branch.y2 - x.y2 == item.y2 - anchor.y2)
+        for x in walk_desc(branch))
+
+
 def find_in(sel, within=None, nodes=None):
     """
     `--in <anchor>`: only the matches in the smallest part of the screen that holds both the anchor
@@ -579,9 +626,20 @@ def find_in(sel, within=None, nodes=None):
             break
     if scope is None:
         raise SystemExit(f"NOT found: {sel!r} anywhere around {within!r}")
-    # a list at the scope, or between the anchor and the scope, means the match is in another item
-    if scope.scrollable or any(p.scrollable for p in ancestors(anchors[0]) if scope in ancestors(p)):
-        raise SystemExit(
+    # A list at the scope, or between the anchor and the scope, means the match is in another item. A list is
+    # not always `scrollable`: rows in a LinearLayout, inside a ScrollView or in nothing, gave the Delete of
+    # the row above (measured). What gives those away is another item's title beside the anchor's own item.
+    item = branch_of(anchors[0], scope)
+    others = [c for c in scope.children if c is not item and holds_a_twin(c, anchors[0], item)] \
+        if item is not anchors[0] else []
+    elsewhere = [t for t in inside if t is not scope and branch_of(t, scope) in others]
+    # An id shared by two items makes the scope a list whatever the match sits in (a header, a footer).
+    # Without one the likeness is only a likeness, and it counts when the match is in that very branch.
+    a_list = scope.scrollable or any(p.scrollable for p in ancestors(anchors[0]) if scope in ancestors(p))
+    if a_list or elsewhere or (others and anchors[0].rid):
+        # Only a match inside an item of its own is proven to be another item's: in a flat list the
+        # nearest Delete may well be the anchor's.
+        raise (OtherItems if len(elsewhere) == len(inside) else SystemExit)(
             f"{sel!r} is not inside the same item as {within!r}: the nearest one belongs to the list around it, "
             "so it would be another item's. Refusing."
         )
@@ -754,7 +812,7 @@ def watch(seconds, sel=None):
             hit = True
             break
     for lab, (first, last) in sorted(seen.items(), key=lambda kv: kv[1][0]):
-        print(f"{first:6.1f}s–{last:5.1f}s  {lab[:100]}")
+        print(f"{first:6.1f}s–{last:5.1f}s  {one_line(lab)}")
     if sel and not hit:
         # It used to re-check the labels it collected, which cannot answer `id=` or `class=`
         # selectors: `watch --until "id=…"` printed "appeared" and then exited 1 (measured).
@@ -2049,6 +2107,10 @@ def main():
         def seen(look):
             try:
                 return bool(look(a.sel, a.within))
+            except OtherItems:
+                if not a.absent:
+                    raise
+                return False
             except SystemExit as e:
                 if not a.absent or "NOT found:" not in str(e) or str(e).startswith("NOT found: anchor"):
                     raise
