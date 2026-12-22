@@ -137,9 +137,9 @@ class Popups(Case):
 
 class Guards(Case):
     def test_a_device_that_is_not_on_the_allow_list_is_refused(self):
-        r = self.run_ui("dump", STUB_SERIAL="RFCRB0XRA7R")
+        r = self.run_ui("dump", STUB_SERIAL="R5CT60ABCDE")
         self.assertNotEqual(0, r.returncode)
-        self.assertSaid(r, "refusing RFCRB0XRA7R")
+        self.assertSaid(r, "refusing R5CT60ABCDE")
         self.assertEqual([], [c for c in self.adb_calls() if c.startswith("shell")],
                          "nothing may be asked of a device the campaign was not given")
 
@@ -575,6 +575,44 @@ class DeviceThatChanges(Case):
                         STUB_DUMP_AFTER_BACK=self.with_dump(TWO_ROWS, "after.xml"))
         self.assertNotEqual(0, r.returncode, r.stdout)
         self.assertSaid(r, "also closed what held the text field")
+
+
+class WhichEmulator(Case):
+    """An AVD is found by reading the process list, so what the list looks like is part of the contract."""
+
+    def running(self, *argv, **over):
+        self.write_config(devices={"phone": "avd:QA_Fake"})
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "x" * 300, *argv])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return self.run_ui("serial", "phone", **over)
+
+    def test_a_running_avd_is_found_in_a_real_process_list(self):
+        r = self.running("qemu-system-fake", "-avd", "QA_Fake", "-port", "5554")
+        self.assertEqual("emulator-5554", r.stdout.strip(), r.stderr)
+
+    def test_a_narrow_terminal_does_not_cut_the_process_list(self):
+        # procps cuts every line at $COLUMNS, even into a pipe, unless told `ww`.
+        r = self.running("qemu-system-fake", "-avd", "QA_Fake", "-port", "5554", COLUMNS=80)
+        self.assertEqual("emulator-5554", r.stdout.strip(), r.stderr)
+
+    def listed(self, line):
+        self.write_config(devices={"phone": "avd:QA_Fake"})
+        with open(os.path.join(self.dir, "ps"), "w") as fh:
+            fh.write(f"#!/bin/sh\necho '{line}'\n")
+        os.chmod(os.path.join(self.dir, "ps"), 0o755)
+        path = self.dir + os.pathsep + os.environ["PATH"]
+        return self.run_ui("serial", "phone", PATH=path), self.run_net("status", "--device", "phone", PATH=path)
+
+    def test_an_avd_started_with_the_at_form_is_running(self):
+        # `emulator @name`: the launcher hands its arguments on unchanged, so there is no `-avd` to find.
+        ui, net = self.listed("/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64 @QA_Fake -port 5554")
+        self.assertEqual("emulator-5554", ui.stdout.strip(), ui.stderr)
+        self.assertEqual(0, net.returncode, net.stderr)
+
+    def test_another_program_with_an_at_is_not_an_emulator(self):
+        ui, _ = self.listed("node /x/emulator-proxy.js @QA_Fake -port 5554")
+        self.assertNotEqual(0, ui.returncode, ui.stdout)
 
 
 class DumpLabels(Case):

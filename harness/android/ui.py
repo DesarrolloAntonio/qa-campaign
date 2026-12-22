@@ -1707,10 +1707,10 @@ def installed(pkg, apk=None):
 def running_avds():
     """Running AVD name → its serial this boot (`emulator-<port>`), or None when the port is not on its
     command line. Read from the computer's processes: no emulator is asked, no adb server started."""
-    procs = subprocess.run(["ps", "-ax", "-o", "command"], capture_output=True, text=True).stdout.splitlines()
+    procs = subprocess.run(["ps", "-axww", "-o", "command"], capture_output=True, text=True).stdout.splitlines()
     running = {}
     for line in procs:
-        m = re.search(r"(?:^|\s)-avd\s+(\S+)", line)
+        m = re.search(r"(?:^|\s)-avd\s+(\S+)", line) or re.match(r"\S*(?:qemu-system|emulator)\S*(?:\s.*?)?\s@([\w.-]+)(?=\s|$)", line)
         if m and ("qemu" in line or "emulator" in line):
             port = re.search(r"(?:^|\s)-port\s+(\d+)", line)
             running.setdefault(m.group(1), f"emulator-{port.group(1)}" if port else None)

@@ -72,10 +72,10 @@ if [ -n "$DEVICES_JSON" ]; then
   DEVICES_JSON=$(ADB="$ADB" python3 -c '
 import json, os, re, subprocess, sys
 devices = json.loads(sys.argv[1])
-procs = subprocess.run(["ps", "-ax", "-o", "command"], capture_output=True, text=True).stdout.splitlines()
+procs = subprocess.run(["ps", "-axww", "-o", "command"], capture_output=True, text=True).stdout.splitlines()
 running = {}
 for line in procs:
-    m = re.search(r"(?:^|\s)-avd\s+(\S+)", line)
+    m = re.search(r"(?:^|\s)-avd\s+(\S+)", line) or re.match(r"\S*(?:qemu-system|emulator)\S*(?:\s.*?)?\s@([\w.-]+)(?=\s|$)", line)
     if m and ("qemu" in line or "emulator" in line):
         p = re.search(r"(?:^|\s)-port\s+(\d+)", line)
         running.setdefault(m.group(1), "emulator-" + p.group(1) if p else None)
@@ -160,7 +160,8 @@ validated() {
   dump=$("$ADB" shell dumpsys connectivity 2>/dev/null | tr -d '\r')
   net=$(printf '%s\n' "$dump" | sed -n 's/^Active default network: *//p' | head -1)
   [ -n "$net" ] && [ "$net" != "none" ] || return 1
-  printf '%s\n' "$dump" | grep -E "NetworkAgentInfo.*network\{$net\}" | grep -q "VALIDATED"
+  # Not `grep -q`: it leaves at the first match, the writer dies of SIGPIPE and `pipefail` calls that "no".
+  printf '%s\n' "$dump" | grep -E "NetworkAgentInfo.*network\{$net\}" | grep "VALIDATED" >/dev/null
 }
 
 # The test server as the device sees it: the argument, else server.urlFromDevice, else server.url.

@@ -105,11 +105,20 @@ class Offline(Case):
         self.assertSaid(r, "something else took the network down")
 
 
+class Online(Case):
+    def test_a_network_that_does_not_come_back_says_so_with_no_serial_set(self):
+        # bash 4+ stops on `${unset#…}` under `set -u`; only the bash 5 job of CI can turn this red.
+        r = self.run_net("on", STUB_VALIDATED="no", QA_NET_TIMEOUT=1)
+        self.assertEqual(1, r.returncode)
+        self.assertSaid(r, "network not validated after 1 s")
+        self.assertNotIn("unbound", r.stderr)
+
+
 class Guards(Case):
     def test_a_device_that_is_not_on_the_allow_list_is_refused(self):
-        r = self.run_net("status", STUB_SERIAL="RFCRB0XRA7R")
+        r = self.run_net("status", STUB_SERIAL="R5CT60ABCDE")
         self.assertEqual(1, r.returncode)
-        self.assertSaid(r, "refusing RFCRB0XRA7R")
+        self.assertSaid(r, "refusing R5CT60ABCDE")
 
     def test_a_throttle_the_emulator_refused_is_not_a_throttle(self):
         r = self.run_net("slow", "edge", STUB_EMU="KO: unknown network speed")

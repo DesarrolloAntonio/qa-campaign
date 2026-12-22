@@ -2,9 +2,9 @@
 # The harness's own tests. No device, no network, no project: they must pass on a laptop with nothing
 # plugged in. Run them after touching anything in harness/.
 #
-#   tests/run            every test
+#   tests/run            every test, one class per process, three at a time (QA_TEST_JOBS=1: one by one)
 #   tests/run test_net   one file
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ $# -gt 0 ]; then exec python3 -m unittest "$@" -v; fi
-exec python3 -m unittest discover -s . -p 'test_*.py' -v
+exec python3 run_all.py
