@@ -11,12 +11,11 @@ import unittest
 
 from harness import REPO, UI, Case
 
-# examples/ is published as the campaign wrote it, and REVIEW.md is a record of its day.
+# examples/ is published as the campaign wrote it.
 DOCS = sorted(
     os.path.relpath(p, REPO)
-    for pattern in ("*.md", "references/*.md", "templates/*.md", "adapters/*.md", "harness/**/*.md", "tests/*.md")
+    for pattern in ("*.md", "references/*.md", "templates/*.md", "adapters/*.md", "harness/**/*.md", "tests/*.md", "docs/*.md")
     for p in glob.glob(os.path.join(REPO, pattern), recursive=True)
-    if os.path.basename(p) != "REVIEW.md"
 )
 
 

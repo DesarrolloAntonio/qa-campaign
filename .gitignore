@@ -8,6 +8,5 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# Promo video (Remotion)
-promo-video/node_modules/
-promo-video/out/
+# The promo video and its Remotion project live in the `media` branch
+promo-video/
