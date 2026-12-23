@@ -79,6 +79,21 @@ What they pin down is the **contract**, not the implementation:
 | print the candidates of a sweep with their file and line, and exit 2 when it read nothing | an empty folder and a clean product looked the same |
 | find every file, command, rule and step the documents name | `references/` and SKILL.md are instructions: one that points nowhere is a harness that lies |
 
-Adding a test: put it beside the others, use `harness.Case` (it builds the workspace and the stub), and
+## What is still open
+
+Known on 2026-12-23. Take a line out when it is fixed or measured.
+
+- **Not covered by a test**: `installed --apk`, `shot` on a second display.
+- **Never seen on a real device**, only on the stub: `fontscale`, `night`, `rotate auto`, `clear` with `FORWARD_DEL`,
+  the `ps -A` and `dd` calls of `log` and `db`, the Android 17 local-network message of `reach`.
+- **`--in` can still take the neighbour's control** when the items are flat siblings, with no row and no scroll.
+- **Secrets that can still print**: a token used as the user name of a URL, and a secret that a logger cut in two.
+- **`db`** can read a rollback-journal database while it is being written, and refuses to join by a session id kept as `TEXT`.
+- **`log`** does not read a process of the app whose name does not start with its package.
+- **`--pkg` with a system dialog in front**: an absence comes out UNPROVEN.
+
+## Adding a test
+
+Put it beside the others, use `harness.Case` (it builds the workspace and the stub), and
 name it as the sentence it defends — `test_a_crash_is_not_a_red`. When a friction report says the
 harness lied, the fix comes with the test that would have caught it.
