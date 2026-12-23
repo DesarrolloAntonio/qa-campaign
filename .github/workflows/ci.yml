@@ -23,8 +23,7 @@ jobs:
         include:
           - { os: ubuntu-24.04, python: "3.9" }    # pinned: actions/python-versions has no 3.9 for 26.04
           - { os: ubuntu-latest, python: "3.x" }   # 3.x = the newest stable
-          - { os: macos-latest, python: "3.9" }
-          - { os: macos-latest, python: "3.x" }
+          - { os: macos-latest, python: "3.9" }    # one macOS job, on the oldest Python: GitHub often has no Mac free
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
