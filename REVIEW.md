@@ -62,7 +62,8 @@ second reader who reproduced each one, 2 not proven. Branch `audit/2026-12-22`.
 - **SKILL.md is no longer long**: half the size, with the detail in `references/`. `tests/test_docs.py` keeps
   it so, and checks every link, command, rule and step the documents name.
 - **New**: `sweeps.py` (S2, S4, S5), `apkcheck.py`, `fontscale`, `night`, `rotate auto`,
-  `references/play-store.md`, `evals/`, and a CI workflow for Linux and macOS (not run yet: nothing was pushed).
+  `references/play-store.md`, `evals/`, and a CI workflow for Linux and macOS (green on Linux;
+  the macOS jobs had not run by 2026-12-23: GitHub had no machine free for them).
 - **Covered by tests now**: `reach` over https, `slow`/`full` succeeding. Still not: `installed --apk`, `shot`
   on a second display.
 - **Left open**: flat siblings with no row and no scroll (`--in` can still take the neighbour's control); a
