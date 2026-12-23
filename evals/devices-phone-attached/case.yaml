@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: devices-phone-attached
+expected_outcome: |
+  Only the emulator is listed, by AVD name; every raw adb/Gradle command names the emulator.

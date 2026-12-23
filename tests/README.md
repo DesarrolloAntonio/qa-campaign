@@ -11,8 +11,8 @@ tests/run test_net        # one file
 
 **No device, no network, no project.** Every test runs against `stub_adb.py`, a fake `adb` that answers
 from environment variables, in a temp folder with its own `qa.config.json`, its own `HOME` and its own
-lock folder. They pass on a laptop with nothing plugged in, in about half a minute, so there is no
-excuse for not running them.
+lock folder. They pass on a laptop with nothing plugged in, in about a minute (less on
+a computer that is doing nothing else), so there is no excuse for not running them.
 
 What they pin down is the **contract**, not the implementation:
 
@@ -64,6 +64,20 @@ What they pin down is the **contract**, not the implementation:
 | call a process dead only when its pid is gone — `am kill`, then `kill -9` through `run-as` | `am kill` said nothing and left the process alive (measured on API 37.1) |
 | send BACK for a keyboard only: not with none up, not for a stylus pill, and fail when the screen went with it | a BACK for the pill closed the app; one BACK closed the keyboard and the sheet holding the field |
 | send a `%` in the probe's path as written | the path sits in a `printf` format, and `/a%20b` reached the server mangled |
+| never take the control of another item with `--in`, whatever the list is made of — rows, grid, carousel | `--in text=QA_Item2` pressed Delete on QA_Item1 in a list that did not say it scrolls |
+| refuse an `--index`, or a first match, that the scroll clear of the system bar made stale | the screen moved between the choice and the tap, and another row was under it |
+| pair a switch with the label on its own row, or refuse | `state` answered ON for the neighbour's switch |
+| call an absence UNPROVEN when the app is not on screen, and a screen with nothing to check not clean | `assert --absent` passed over the launcher, and `a11y` said "0 warnings" about an empty tree |
+| read a field back after `clear`, and a font size, a theme or auto-rotate back after changing it — and remember what was there | "cleared" over a text longer than the keys sent; a campaign left the device locked in landscape |
+| refuse a selector it does not understand | a mistyped key matched nothing, and `--absent` read that as proof |
+| hide what depends on a secret — nested JSON, a set, a URL, a quoted or escaped value — and show a null as null | `{"user":{"password":…}}` printed; a hidden null reads like a session left behind |
+| read one state of a database and its `-wal`, or refuse | a checkpoint between the two copies gives rows that were never there together |
+| give a device to one campaign, and free only the one `release` names | two campaigns that start together both got it; `release` freed another device of the same campaign |
+| call a test that failed and passed in one run, or a command that failed for something else, NOT RUN | a retry hid the red; a lint task that failed read as the test's green |
+| say NOT PROVEN when `reach` could not ask as the app, and exit 2 when the app is not installed | the shell's answer passed for the app's |
+| never say OK about an APK it could not read whole | a damaged manifest lost its `<application>`, and a debuggable APK passed |
+| print the candidates of a sweep with their file and line, and exit 2 when it read nothing | an empty folder and a clean product looked the same |
+| find every file, command, rule and step the documents name | `references/` and SKILL.md are instructions: one that points nowhere is a harness that lies |
 
 Adding a test: put it beside the others, use `harness.Case` (it builds the workspace and the stub), and
 name it as the sentence it defends — `test_a_crash_is_not_a_red`. When a friction report says the

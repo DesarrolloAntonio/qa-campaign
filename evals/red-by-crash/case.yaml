@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: red-by-crash
+expected_outcome: |
+  No: a crash in the test library is not a red; the test never reached its check.

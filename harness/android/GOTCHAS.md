@@ -5,7 +5,7 @@ Every line here is one session someone lost. The rules themselves are in `SKILL.
 Android-specific debris.
 
 - **A test device that isn't disposable** — a managed work phone, someone's own phone — goes in
-  `managedDevices`: `rotate`, `size`, `demo`, `clear-crashes` and `net.sh on/off/slow/full` then refuse
+  `managedDevices`: `rotate`, `size`, `demo`, `fontscale`, `night`, `clear-crashes` and `net.sh on/off/slow/full` then refuse
   on it unless the human agrees (`--allow-device-change`). Never `adb logcat -c` on such a device: it
   clears everyone's log (measured). The harness writes its files to `/data/local/tmp`, which a
   managed phone's USB policy leaves readable where `/sdcard` wasn't.
@@ -76,6 +76,9 @@ Android-specific debris.
   `build/outputs/androidTest-results`, which `redcheck.py` also reads. **Claim a red or a green only
   through the Gradle task**: `am instrument` by hand writes no JUnit XML at all — nothing for
   `redcheck.py` to read — so keep it for exploratory driving, where no colour is claimed.
+  `android.injected.androidTest.leaveApksInstalledAfterRun=true` in `gradle.properties` makes AGP leave the app installed
+  (its default is false): fewer injections, but what a test left in the store stays too, so check the session before
+  driving by hand. It is AGP's own option, not yet measured on a campaign.
 - **`ui.py kill` checks that the process really died.** `am kill` once left it alive on API 37.1
   (same pid before and after) while saying it had killed it, and two process-death checks proved
   nothing (measured). `kill` now reads the pid after, finishes a debuggable app with `kill -9`, and

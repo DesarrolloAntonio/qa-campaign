@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: green-under-break
+expected_outcome: |
+  The test or the break is wrong; it is not counted; find why, make it fail for the reason it names.

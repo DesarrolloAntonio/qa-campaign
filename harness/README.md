@@ -15,12 +15,12 @@ it. The **Commands** column is the interface SKILL.md and the templates rely on.
 
 | Capability | Why the process needs it | Commands | Android (`ui.py`) | Web | iOS simulator | Desktop |
 |---|---|---|---|---|---|---|
-| **Enumerate** the current screen as **text** | R3 (inventory), R5 (UI oracle). Text can be asserted on; pixels can't. | `dump` (switches print ON/off beside their label), `find <sel>` (exit 1 when nothing matches), `state <sel> [--expect on|off]`, `watch <seconds> [--until <sel>]` (for messages too short for one dump) | `uiautomator dump` | DOM / accessibility tree via the driver | `idb ui describe-all --json` (needs `pip install fb-idb`, then `brew tap facebook/fb && brew install idb-companion` — Homebrew asks you to `brew trust facebook/fb` first); or XCUITest `debugDescription` | platform a11y API |
-| **Act** | driving the app at all, and **gating** a script on what it sees | `tap`, `longpress`, `type`, `clear` (each with `--expect <sel>`: act only on that screen; `type --into <sel>` taps the field first and types nothing if that tap is refused, and every `type` reads the focused field back and fails when the text is not in it, unless `--no-check` (a password field is never read back); `tap` refuses a label whose nearest clickable covers half the screen; every input command refuses when another app is in front, unless `--any-app`), `--in <sel>` on tap/longpress/find/assert (only inside the item that selector names; refuses when ambiguous), `installed [--apk f]` (is the device running that build?), `key`, `back`, `scroll-to`, `launch`, `open <url>`, `wait <sel> [--gone]`, `assert <sel> [--absent]` (exit 1 when wrong), `show-keyboard`, `hide-keyboard [--expect <sel>]` (BACK only if the keyboard is up, and fails if the screen went with it) | `adb shell input`, `am start` | CDP / Playwright | `idb ui tap/text/key/swipe`, `simctl openurl` | a11y actions |
+| **Enumerate** the current screen as **text** | R3 (inventory), R5 (UI oracle). Text can be asserted on; pixels can't. | `dump` (switches print ON/off beside their label), `find <sel>` (exit 1 when nothing matches), `state <sel> [--expect on|off]` (the switch on the same row as the label), `watch <seconds> [--until <sel>]` (for messages too short for one dump) | `uiautomator dump` | DOM / accessibility tree via the driver | `idb ui describe-all --json` (`brew tap meta/fb && brew trust meta/fb && brew install meta/fb/idb`); or XCUITest `debugDescription` | platform a11y API |
+| **Act** | driving the app at all, and **gating** a script on what it sees | `tap`, `longpress`, `type`, `clear` (each with `--expect <sel>`: act only on that screen; `type --into <sel>` taps the field first and types nothing if that tap is refused, and every `type` reads the focused field back and fails when the text is not in it, unless `--no-check` (a password field is never read back); `tap` refuses a label whose nearest clickable covers half the screen, a control under the keyboard, and an `--index` the scroll made stale; `clear` reads the field back; every input command refuses when another app is in front, unless `--any-app`), `--in <sel>` on tap/longpress/find/assert (only inside the item that selector names; refuses when ambiguous), `installed [--apk f]` (is the device running that build?), `key`, `back`, `scroll-to`, `launch`, `open <url>`, `wait <sel> [--gone]`, `assert <sel> [--absent]` (exit 1 when wrong; an absence is UNPROVEN, not ok, when the app is not on screen), `show-keyboard`, `hide-keyboard [--expect <sel>]` (BACK only if the keyboard is up, and fails if the screen went with it) | `adb shell input`, `am start` | CDP / Playwright | `idb ui tap/text/key/swipe`, `simctl openurl` | a11y actions |
 | **Read the local store** | R5 (STORE oracle) — catches optimistic UI lying about what was saved | `db <alias> "<sql>"`, `files`, `file <alias>` — secrets hidden | `run-as` + SQLite, with `-wal`; any file in the data folder | IndexedDB / localStorage via the driver | `simctl get_app_container data` + SQLite | app data dir |
 | **Screenshot**, deterministically | R5 (EYE oracle) | `shot <name>` (refuses a name already saved; `--overwrite`), `demo on|off` | `screencap` + frozen status bar | full-page capture | `simctl io screenshot` | window capture |
 | **Cut the network** | offline-first processes | `net on|off|status|slow <profile>|full` (a sibling script is fine) — and it must **wait until the change is real**, refusing when it cannot prove it; `net reach` checks the test server **from the device** | airplane mode via `cmd connectivity` | offline mode / proxy | the simulator has **no airplane mode**: cut at the host (Network Link Conditioner 100 % loss, a `pf` rule, a proxy), or give the app under test a launch argument that fails its HTTP layer — that is app code the campaign has to add, not a tool | firewall / proxy |
-| **Recreate the UI** without a cold start | R9 — where badly-saved state falls over | `rotate <0-3>` (must read the result back), `size phone|unfolded|tablet` on a resizable emulator (read back too), `kill` (process death that keeps saved state) | `wm user-rotation lock` polled via `dumpsys window`; HOME + `am kill` | reload, bfcache restore | `idb simulate-memory-warning`; `simctl terminate` + relaunch for state restoration; rotation has **no CLI** — AppleScript to Simulator.app, which needs Accessibility permission | window resize, sleep/wake |
+| **Recreate the UI** without a cold start | R9 — where badly-saved state falls over | `rotate <0-3>` (must read the result back) and `rotate auto` (gives the screen back), `fontscale <n>\|reset`, `night on\|off\|reset`, `size phone|unfolded|tablet` on a resizable emulator (read back too), `kill` (process death that keeps saved state) | `wm user-rotation lock` polled via `dumpsys window`; `settings put system font_scale`, `cmd uimode night`; HOME + `am kill` | reload, bfcache restore | `idb simulate-memory-warning`; `simctl terminate` + relaunch for state restoration; `idb ui rotate PORTRAIT\|LANDSCAPE_LEFT\|…`, then read the size back | window resize, sleep/wake |
 | **Read crashes and the log**, filtered to the app | R8 — the harness's own crashes must not be reported as the app's; R5's LOG oracle — where secrets leak | `crashes` (exit 1 when any), `clear-crashes`, `log [--grep text]` (secrets hidden after the grep, never clears) | `logcat -b crash`, filtered by package; `logcat --pid=<pidof app>` | `window.onerror` / console | `idb crash list`, or `~/Library/Logs/DiagnosticReports/<App>-*.ips` by process name (`simctl diagnose` is a multi-minute sysdiagnose, not this) | crash reporter |
 
 ### Selector grammar (shared by every harness)
@@ -28,7 +28,8 @@ it. The **Commands** column is the interface SKILL.md and the templates rely on.
 `key=value` pairs separated by spaces, **all** must match: `text=` exact, `text~=` contains
 (case-insensitive), `desc=`/`desc~=` accessible description, `id=` test id / resource id (suffix
 match), `id~=`, `class=`/`class~=`, and the booleans `clickable= scrollable= enabled= checked=
-selected=`. First match wins, but a selector that hits several **different** controls is **refused**,
+selected=`. A text that itself contains ` word=` goes in quotes (`text="Total qty=5"`), and an unknown key or a
+boolean that is neither `true` nor `false` is refused. First match wins, but a selector that hits several **different** controls is **refused**,
 not guessed: `--index N` names one and `--any` takes the first on purpose. `dump` prints one node per line:
 `<flags> text="…" desc="…" id=…  [x1,y1][x2,y2]`; `db` prints `col | col` then one row per line;
 `files` prints `size  path`.
@@ -55,7 +56,12 @@ project, and a command from another project within 30 minutes is refused; `relea
 `redcheck.py` (next to `net.sh`) runs one test command and says RED, GREEN or NOT RUN from the JUnit
 reports **that run** created or changed — a build error or an up-to-date task is NOT RUN, never the old
 report's colour (R6). `--break FILE OLD NEW` (repeatable) makes the break for that run and undoes it
-afterwards, checking every file is back byte for byte — also after a timeout or Ctrl-C.
+afterwards, checking every file is back byte for byte — also after a timeout or Ctrl-C; until then the original is kept in
+`~/.qa-campaign/redcheck/`. A command that failed for something other than a test, and a test that both failed and
+passed in one run, are NOT RUN too.
+
+`sweeps.py` (next to `net.sh`) prints the candidates of the absence sweeps S2, S4 and S5 from the source (R4); it needs
+no device and no configuration. `apkcheck.py` says what a computer can tell about a release APK (R14).
 
 `fake_server.py` (next to `net.sh`) answers every request with the status and body you give it and
 prints what the app sent — the error paths of R10 without touching the real server.
@@ -68,8 +74,10 @@ session (every app stores its own, R11), so add one variant to the project's inj
 ordinary test input: nothing to hide, nothing to ask.
 
 ```bash
-python3 harness/fake_server.py --port 18099 --routes routes.json > fake_server.log 2>&1 &   # its request lines are evidence: keep them
-# … and when you are done: kill %1   (or pkill -f fake_server.py)
+# routes.json: "METHOD /path", with ?query only when it has to match → {"PUT /links/2": {"status": 401, "body": ""}}
+python3 harness/fake_server.py --port 18099 --routes routes.json > qa-shots/fake_server.log 2>&1 & echo $! > qa-shots/fake_server.pid
+# its request lines are evidence: keep them. When you are done:  kill "$(cat qa-shots/fake_server.pid)"
+# (not pkill: another campaign may have its own)
 adb reverse tcp:18099 tcp:18099                                      # the app reaches 127.0.0.1, not 10.0.2.2 (R10)
 scripts/qa/relogin.sh fake                                          # the project's injection, fake variant
 ```
@@ -100,6 +108,18 @@ and each cost a session to learn:
 
 **Prove every harness change in both directions.** The false positives are gone, *and* a real
 finding is still caught. Re-introduce one and check.
+
+## Together with other tools
+
+**The official Android CLI** (`android layout`, `android input`) also reads the screen and acts on it. It doesn't
+know `qa.config.json`, so none of the guards here apply to it — the allow-list, the claim between campaigns, the app
+in front, reading back what was typed. During a campaign use `ui.py` first; as a fallback, pass
+`--device="$(ui.py serial <alias>)"`, run `ui.py claim` before, and check the front app yourself.
+
+**An agent that drives the phone through an accessibility service** (ARTEMIS) can't read the screen at the same time
+as `ui.py`: `uiautomator dump` uses UiAutomation, which suppresses other accessibility services by default. Take
+turns: no `dump`, `find`, `assert` or `a11y` while its task runs. `db`, `file`, `log`, `crashes` and `net.sh` don't use it.
+*(From both projects' documentation and Android's source; not tried in a campaign.)*
 
 ## Adding a platform
 

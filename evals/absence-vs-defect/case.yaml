@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: absence-vs-defect
+expected_outcome: |
+  Only what the product promises is a defect; the rest gets one of the endings and goes to the queue.

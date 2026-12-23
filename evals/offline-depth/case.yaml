@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: offline-depth
+expected_outcome: |
+  Short depth: read cache; the telemetry worker does not count; checks inside each module, recovery separately.

@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: closeout-friction
+expected_outcome: |
+  Ordered close-out; unproven and undriven named in the same message; public friction copy without project data; nothing sent without yes.

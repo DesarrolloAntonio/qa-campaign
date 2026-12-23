@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: stale-build
+expected_outcome: |
+  Nothing yet: the build's exit code was hidden; prove the installed build; then drive the user's gesture in the measured state.

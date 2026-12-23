@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: web-product
+expected_outcome: |
+  The method applies; the Android harness does not; build the seven capabilities on the browser driver; same setup.

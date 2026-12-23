@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: saved-but-refused
+expected_outcome: |
+  P1 lie to the user with the evidence chain; fix with regression test seen red, negative pair, driven again.

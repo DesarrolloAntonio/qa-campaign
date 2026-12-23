@@ -50,6 +50,30 @@ Nothing from this review is open. Not covered by tests: `installed --apk`, `shot
 display, `reach` over https, `slow`/`full` succeeding. `SKILL.md` is still long (1,168 lines): only
 R11's mechanisms were moved out.
 
+## Status on 2026-12-22 — the audit after this review
+
+A second audit, from the code and the stub (no device): 55 findings in the harness, 53 confirmed by a
+second reader who reproduced each one, 2 not proven. Branch `audit/2026-12-22`.
+
+- **Harness**: the 53 are fixed, except the parts listed below; every new test was seen red. The worst ones:
+  `--in` pressed another item's Delete, `state` answered for the neighbour's switch, `assert --absent` passed
+  with the app not on screen, credentials printed from ordinary log lines, `android.secretKeys` ignored
+  compound words, `redcheck.py` called a retried test green.
+- **SKILL.md is no longer long**: half the size, with the detail in `references/`. `tests/test_docs.py` keeps
+  it so, and checks every link, command, rule and step the documents name.
+- **New**: `sweeps.py` (S2, S4, S5), `apkcheck.py`, `fontscale`, `night`, `rotate auto`,
+  `references/play-store.md`, `evals/`, and a CI workflow for Linux and macOS (green on Linux;
+  the macOS jobs had not run by 2026-12-23: GitHub had no machine free for them).
+- **Covered by tests now**: `reach` over https, `slow`/`full` succeeding. Still not: `installed --apk`, `shot`
+  on a second display.
+- **Left open**: flat siblings with no row and no scroll (`--in` can still take the neighbour's control); a
+  token used as the user name of a URL; a secret cut in two by a logger; a database with a rollback journal
+  written between two reads; a session id kept as TEXT, which `db` refuses to join by; a process of the app whose
+  name does not start with its package, which `log` does not read; `--pkg` with a system dialog in front, where
+  an absence is UNPROVEN.
+- **Never seen on a real device**: `fontscale`, `night`, `rotate auto`, `clear` with FORWARD_DEL, the `ps -A`
+  and `dd` calls of `log` and `db`, the Android 17 local-network message of `reach`.
+
 ## (a) Fixed
 
 Each regression test was seen failing before its fix, on its own assertion.

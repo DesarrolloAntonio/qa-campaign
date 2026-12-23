@@ -10,6 +10,7 @@ Selectors (space-separated, ALL must match):
     desc=Settings      contentDescription    desc~=sync      contains
     id=fab_add         testTag / resource-id (suffix)        id~=row_        contains
     class=… class~=…   clickable= scrollable= enabled= checked= selected=  (true/false)
+    text="Total qty=5"      quote a text that itself contains a `word=`
 The first match is used; a selector that hits several DIFFERENT controls is refused instead — name one
 with `--index N`, or `--any` to take the first on purpose. `--expect <sel>` on tap/longpress/type/clear acts only if that selector is on screen.
 `--in <sel>` on tap/longpress/find/assert looks only inside the item that selector names.
@@ -23,6 +24,8 @@ with `--index N`, or `--any` to take the first on purpose. `--expect <sel>` on t
     ui.py hide-keyboard            # BACK only if the keyboard is showing
     ui.py rotate 1                 # and reads the rotation back from the window manager
     ui.py size tablet              # resizable emulator: phone | unfolded | tablet, read back too
+    ui.py rotate auto              # when done: the lock off, auto-rotate on again
+    ui.py fontscale 2.0            # and `reset`: what was there before; `night on|off|reset` too
     ui.py demo on                  # frozen status bar, so two screenshots are comparable
     ui.py db main "select id, title, syncStatus from items"   # secret-looking columns come out <hidden>
     ui.py files                    # every file the app keeps, with sizes: where its stores really are
@@ -46,7 +49,10 @@ once `devices` lists anything, refuses any device that is not on the list.
 """
 import argparse
 import datetime
+import fcntl
+import functools
 import hashlib
+import heapq
 import html
 import os
 import re
@@ -57,6 +63,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 import json
@@ -133,6 +140,14 @@ if APP_PKGS and DEFAULT_PKG and DEFAULT_PKG not in APP_PKGS:
 _PREFIX_OK = False
 
 
+def config_list(value, key):
+    """A setting that guards something is a list or a refusal: `"managedDevices": "phone"` became the set
+    of its letters, matched nothing, and the managed phone was rotated without a word (measured)."""
+    if value and not isinstance(value, list):
+        raise SystemExit(f"`{key}` in {CONFIG_PATH} must be a list — write {json.dumps([value])}, not {json.dumps(value)}")
+    return [str(v) for v in value or []]
+
+
 def is_app(pkg):
     """Does a node's package belong to the app under test?"""
     if APP_PKGS:
@@ -160,13 +175,12 @@ def require_one_app():
 # `_` are comments. Once this lists anything, no other device is touched (see require_device).
 DEVICES = {k: v for k, v in CONFIG.get("devices", {}).items() if not k.startswith("_")} \
     if isinstance(CONFIG.get("devices"), dict) else {}
-CLAIM = True  # `release` and `serial` look without stamping the device
 DEVICE_TMP = "/data/local/tmp"
 # Devices that are not the campaign's to alter — a managed work phone, someone's own phone. Aliases or
 # serials. Commands that change device-wide settings or clear shared buffers refuse on them unless
 # --allow-device-change: the harness used to assume every test device was disposable (measured).
-MANAGED = set(CONFIG.get("managedDevices") or [])
-DEVICE_CHANGING = ("rotate", "size", "demo", "clear-crashes")
+MANAGED = set(config_list(CONFIG.get("managedDevices"), "managedDevices"))
+DEVICE_CHANGING = ("rotate", "size", "demo", "fontscale", "night", "clear-crashes")
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 
@@ -209,20 +223,20 @@ def require_device():
     try:
         res = subprocess.run([ADB, "get-state"], capture_output=True, timeout=20)
     except subprocess.TimeoutExpired:
-        raise SystemExit("adb get-state did not answer in 20s — is the adb server stuck? (`adb kill-server`, then `adb devices`)")
+        raise SystemExit("adb get-state did not answer in 20s — the adb server may be stuck. Do NOT run `adb kill-server`: "
+                         "it cuts every other campaign and device on this computer. Ask the human (SKILL.md R2, stop 3).")
     if res.returncode == 0 and b"device" in res.stdout:
         # A work or personal phone plugged into the same machine answers too, and with a single
         # device attached adb picks it without being asked. A listed `devices` is the allow-list.
         serial = subprocess.run([ADB, "get-serialno"], capture_output=True, timeout=20).stdout.decode(errors="replace").strip()
-        if DEVICES and serial not in {resolve_device(v) for v in DEVICES.values()}:
+        if DEVICES and not aliases_of(serial, DEVICES):
             listed = ", ".join(f"{k}={v}" for k, v in sorted(DEVICES.items()))
             raise SystemExit(
                 f"refusing {serial or 'the connected device'}: it is not in `devices` in {CONFIG_PATH} ({listed}). "
                 "The campaign never touches a device it was not given — pass --device <alias>, or add it to the list "
                 "if it really is a test device."
             )
-        if CLAIM:
-            claim_device(serial)
+        claim_device(serial)
         return
     attached = subprocess.run([ADB, "devices"], capture_output=True, timeout=20).stdout.decode(errors="replace").strip()
     serial = os.environ.get("ANDROID_SERIAL") or "(none — set --device, --serial or ANDROID_SERIAL)"
@@ -322,9 +336,9 @@ class Node:
                                          ("•", self.selected), ("×", not self.enabled)) if on)
         parts = []
         if self.text:
-            parts.append(f'text="{self.text[:70]}"')
+            parts.append(f'text="{one_line(self.text)}"')
         if self.desc:
-            parts.append(f'desc="{self.desc[:70]}"')
+            parts.append(f'desc="{one_line(self.desc)}"')
         if self.rid:
             parts.append(f"id={self.rid.split('/')[-1]}")
         if self.checkable:
@@ -337,17 +351,30 @@ class Node:
                         yield x.label()
                     yield from labels(x.children)
             own = next(labels(self.children), "")
-            beside = own or next((x.label() for x in (self.parent.children if self.parent else []) if x is not self and x.label()), "")
+            beside = own or next((x.label() for x in (self.parent.children if self.parent else [])
+                                  if x is not self and x.label() and same_row(x, self)), "")
             # A label from BESIDE it is not its name: two unlabeled checkboxes both printed `off ("item one")`,
-            # which reads as the app naming them so (measured). Say whose label it is.
+            # which reads as the app naming them so (measured). Say whose label it is — and only one on its own
+            # row: with every row's children under one parent, each switch was given the first row's label.
             if self.text or self.desc or not beside:
                 said = ""
             elif own:
-                said = f' ("{own[:40]}")'
+                said = f' ("{one_line(own)}")'
             else:
-                said = f' (no label; beside "{beside[:40]}")'
+                said = f' (no label; beside "{one_line(beside)}")'
             parts.append(f"{'ON' if self.checked else 'off'}" + said)
         return f"{'  ' * min(self.depth, 12)}{flags:<3} {' '.join(parts) or self.cls.split('.')[-1]}  [{self.x1},{self.y1}][{self.x2},{self.y2}]"
+
+
+def same_row(a, b):
+    """Is the middle of one level with the other?"""
+    return a.y1 <= b.center[1] < a.y2 or b.y1 <= a.center[1] < b.y2
+
+
+def one_line(s):
+    """A text as printed: whole — cut at 70 characters it read as the app cutting it, and a sweep that
+    greps `dump` missed what came after — and on one line, so that one node stays one line."""
+    return s.replace("\r", "\\r").replace("\n", "\\n")
 
 
 SYSTEM_UI_PKGS = ("com.android.systemui",)
@@ -404,45 +431,67 @@ def dump(retries=4, windows=False):
     raise SystemExit(f"uiautomator dump did not answer: {last}")
 
 
+SELECTOR_FIELDS = ("text", "desc", "id", "class")
+SELECTOR_FLAGS = ("clickable", "scrollable", "enabled", "checked", "selected")
+# One condition: key, operator, and a value that runs to the next condition — or to its closing quote.
+CONDITION_RE = re.compile(r'(\w+)(~?=)(\s*"(.*?)"|.*?)\s*(?=\s\w+~?=|$)', re.S)
+
+
 def parse_selector(sel):
-    conds = []
-    # "text=Add list clickable=true" → two conditions; a value may contain spaces.
-    for tok in re.split(r"\s+(?=\w+~?=)", sel.strip()):
-        m = re.match(r"(\w+)(~?=)(.*)", tok, re.S)
-        if not m:
-            raise SystemExit(f"malformed selector: {tok!r}")
-        key, op, val = m.groups()
-        conds.append((key, op, val.strip().strip('"')))
-    if not conds:
+    """
+    [(key, operator, readings)], checked here, before the screen is read: a key or a value that could
+    never match made every `--absent` and `--gone` pass, and was refused only when some node happened to
+    match the conditions before it (measured).
+    """
+    conds, rest = [], sel.strip()
+    if not rest:
         raise SystemExit(f"selector has no conditions: {sel!r}")
+    while rest:
+        # "text=Add list clickable=true" → two conditions; a value may contain spaces.
+        m = CONDITION_RE.match(rest)
+        if not m:
+            raise SystemExit(f"malformed selector: {rest!r}")
+        key, op, val, unquoted = m.groups()
+        if key not in SELECTOR_FIELDS + SELECTOR_FLAGS:
+            raise SystemExit(f"unknown selector key: {key} (in {sel!r}). If it is part of the text, quote the whole "
+                             "text: text=\"Total qty=5\"")
+        # Quotes around the whole value may delimit it or be on the screen: either reading matches. A quote at
+        # one end only is the text's own — stripping it called `Delete "QA_Item1"` absent while it showed.
+        readings = {val.strip()} if unquoted is None else {val.strip(), unquoted}
+        # `dump` prints a line break as \n (see one_line), and that is what gets pasted here.
+        readings |= {v.replace("\\r", "\r").replace("\\n", "\n") for v in readings}
+        if key in SELECTOR_FLAGS:
+            readings = {v.lower() for v in readings} & {"true", "false"}
+            if op != "=" or not readings:
+                raise SystemExit(f"{key} takes =true or =false, not {op}{val.strip()}")
+        conds.append((key, op, readings))
+        rest = rest[m.end():].strip()
     return conds
 
 
 def matches(n, conds):
-    for key, op, val in conds:
-        field = {"text": n.text, "desc": n.desc, "id": n.rid, "class": n.cls}.get(key)
-        if key in ("clickable", "scrollable", "enabled", "checked", "selected"):
-            if str(getattr(n, key)).lower() != val.lower():
+    for key, op, readings in conds:
+        if key in SELECTOR_FLAGS:
+            if str(getattr(n, key)).lower() not in readings:
                 return False
             continue
-        if field is None:
-            raise SystemExit(f"unknown selector key: {key}")
+        field = {"text": n.text, "desc": n.desc, "id": n.rid, "class": n.cls}[key]
         if key == "id" and op == "=":
             # The part after the slash, or the whole resource-id: `id=com.x:id/title` matched nothing
             # before, although that is what the dump prints (audit).
-            if field != val and field.split("/")[-1] != val:
+            if field not in readings and field.split("/")[-1] not in readings:
                 return False
         elif op == "=":
-            if field != val:
+            if field not in readings:
                 return False
-        elif val.lower() not in field.lower():
+        elif not any(val.lower() in field.lower() for val in readings):
             return False
     return True
 
 
 def find(sel, nodes=None):
     conds = parse_selector(sel)
-    return [n for n in (nodes or dump()) if matches(n, conds)]
+    return [n for n in (dump() if nodes is None else nodes) if matches(n, conds)]
 
 
 def pick(sel, index=0, nodes=None):
@@ -464,29 +513,108 @@ def clickable_ancestor(n):
 # ── actions ──────────────────────────────────────────────────────────────────────────────────────
 
 
-def ensure_tappable(sel, n, index=0, within=None):
-    """Scrolls the node away from the system bars before tapping it.
+def system_bars(h):
+    """(y below the status bar, y above the gesture bar): between them a tap reaches the app."""
+    return int(h * 0.035), int(h * 0.94)
+
+
+def refuse_under_keyboard(what, x, y):
+    # The dump still lists nodes the keyboard covers: a tap meant for "Create" typed a "g" into a
+    # field, twice (measured). Same for the stylus pill over a nav rail.
+    for x1, y1, x2, y2 in ime_rects():
+        if x1 <= x < x2 and y1 <= y < y2:
+            raise SystemExit(f"refusing: {what} @({x},{y}) is under the keyboard — a touch there types instead. "
+                             "`hide-keyboard` first.")
+
+
+def refuse_no_size(sel, n):
+    # Not seen on a device, only possible: a WebView may list what is below the fold with empty bounds, and
+    # the "centre" of nothing is a corner of the screen.
+    if n.w <= 0 or n.h <= 0:
+        raise SystemExit(f"refusing: {sel!r} has no size ([{n.x1},{n.y1}][{n.x2},{n.y2}]) — it is in the tree but not on "
+                         "the screen. `scroll-to` it first.")
+
+
+def ensure_tappable(sel, nodes, found, index=None, within=None, allow_any=False):
+    """The match to tap and the control that takes its click — scrolled away from the system bars first,
+    and then both read again.
 
     An element whose centre falls in the gesture bar (bottom) or the status bar (top) gets its tap
     delivered to the SYSTEM, not the app, and the control looks dead. Measured on a real campaign;
     it is indistinguishable from a genuinely dead button. The zones are a fraction of the height,
     which is a guess that has held on every device tried so far.
     """
+    matched = found[index or 0]
+    if len(found) == 1:
+        index = None                   # `--index 0` of one match counted nothing
+    n = clickable_ancestor(matched)
+    refuse_no_size(sel, n)
     w, h = screen_size()
-    bottom_zone, top_zone = int(h * 0.94), int(h * 0.035)
+    top_zone, bottom_zone = system_bars(h)
     _, cy = n.center
     if top_zone < cy < bottom_zone:
-        return n
+        return matched, n
     direction = 1 if cy >= bottom_zone else -1
-    shell("input", "swipe", str(w // 2), str(int(h * 0.6 + 300 * direction)),
-          str(w // 2), str(int(h * 0.6 - 300 * direction)), "250")
+    start = int(h * 0.6 + 300 * direction)
+    # Before the swipe, not after it: with a keyboard up the swipe itself started on the keys.
+    refuse_under_keyboard(shown(n) or sel, *n.center)
+    refuse_under_keyboard(f"the swipe that would clear {shown(n) or sel} of the system bar", w // 2, start)
+    shell("input", "swipe", str(w // 2), str(start), str(w // 2), str(int(h * 0.6 - 300 * direction)), "250")
     time.sleep(0.7)
     # Re-pick INSIDE the same scope: a plain pick after scrolling would take the first match on the
     # whole screen — another card's Delete.
-    found = find_in(sel, within, dump())
-    if len(found) <= index:
+    after = dump()
+    again = find_in(sel, within, after)
+    # A bottom bar stays while the list above it moves: what is still in its place is the same control, whatever
+    # came into the list before it. Only if NOTHING outside a scrollable moved: a web page can scroll without
+    # any node saying so, and then the same place holds another item's.
+    if not in_a_scrollable(matched) and [where(x) for x in after if not in_a_scrollable(x)] == \
+            [where(x) for x in nodes if not in_a_scrollable(x)]:
+        still = next((m for m in again if where(m) == where(matched) and not in_a_scrollable(m)), None)
+        if still is not None:
+            return still, clickable_ancestor(still)
+    if len(again) <= (index or 0):
         raise SystemExit(f"NOT found after scrolling it clear of the system bars: {sel!r}" + (f" in {within!r}" if within else ""))
-    return clickable_ancestor(found[index])
+    # Even so, a place in the list means nothing once rows left or came in: `--index 7` was the next item's
+    # Delete, and the first match was a row that had come in above. The WHOLE tree is compared, because with
+    # rows of one height another item lands on exactly the same bounds.
+    if [where(x) for x in after] != [where(x) for x in nodes]:
+        counted = index is not None and not (within and len(again) == len(found))
+        came_in_above = index is None and direction < 0 and not allow_any and len({id(clickable_ancestor(m)) for m in again}) > 1
+        if counted or came_in_above:
+            raise SystemExit(
+                f"refusing: {sel!r} was under a system bar, and the screen moved to clear it, so which one "
+                f"{'--index ' + str(index) if counted else 'the first match'} is has changed. Nothing was tapped: `dump` again, "
+                "and name the item (`--in`) or its new place."
+            )
+    return again[index or 0], clickable_ancestor(again[index or 0])
+
+
+def in_a_scrollable(n):
+    return any(p.scrollable for p in ancestors(n))
+
+
+def where(n):
+    return n.text, n.desc, n.rid, n.cls, n.x1, n.y1, n.x2, n.y2
+
+
+def press_point(sel, matched, n):
+    """
+    Where to press `n` so that `n` takes it: its centre, unless another control sits there. `tap "text=<title>"`
+    climbed to the card, pressed the card's centre and hit the Delete in the middle of it, printing the
+    title (seen on a made-up tree, not on a device). Then the point is the match's own centre, or the free one nearest the middle.
+    """
+    inner = [c for c in walk_desc(n) if c.clickable]
+    if not any(c.x1 <= n.center[0] < c.x2 and c.y1 <= n.center[1] < c.y2 for c in inner):
+        return n.center
+    top, bottom = system_bars(screen_size()[1])
+    grid = sorted(((i, j) for i in range(1, 8) for j in range(1, 8)), key=lambda p: abs(p[0] - 4) + abs(p[1] - 4))
+    for x, y in [matched.center] + [(n.x1 + n.w * i // 8, n.y1 + n.h * j // 8) for i, j in grid]:
+        if (n.x1 <= x < n.x2 and n.y1 <= y < n.y2 and top < y < bottom
+                and not any(c.x1 <= x < c.x2 and c.y1 <= y < c.y2 for c in inner)):
+            return x, y
+    raise SystemExit(f"refusing: other controls cover {sel!r} ({', '.join(described(c) for c in inner[:3])}), so a tap on it "
+                     "presses one of them. Name the one you mean.")
 
 
 def shown(n):
@@ -548,6 +676,27 @@ def check_expected(expect, nodes=None):
     return nodes
 
 
+class OtherItems(SystemExit):
+    """Every match is inside an item that is not the anchor's: nothing to act on — and, for
+    `assert --absent`, the proof that the anchor's own item has none."""
+
+
+def branch_of(n, scope):
+    """The direct child of `scope` that holds `n` — `n` itself when nothing stands between them."""
+    return next((p for p in ancestors(n) if p.parent is scope), n)
+
+
+def holds_a_twin(branch, anchor, item):
+    """Does `branch` hold the counterpart of `anchor` — the title of ANOTHER item? Same class, same id, and
+    at the same place in its own item: as far in (the rows of a list, the cells of a grid) or as far down.
+    From its top or from its bottom: an item half scrolled out is cut at one end. With no id to go by, both."""
+    def twin(x):
+        across = x.x1 == anchor.x1 or (x.x1 - branch.x1, branch.w) == (anchor.x1 - item.x1, item.w)
+        down = x.y1 - branch.y1 == anchor.y1 - item.y1 or branch.y2 - x.y2 == item.y2 - anchor.y2
+        return x.cls == anchor.cls and x.rid == anchor.rid and ((across or down) if x.rid else (across and down))
+    return any(twin(x) for x in walk_desc(branch))
+
+
 def find_in(sel, within=None, nodes=None):
     """
     `--in <anchor>`: only the matches in the smallest part of the screen that holds both the anchor
@@ -559,7 +708,7 @@ def find_in(sel, within=None, nodes=None):
     shared part is a scrolling list (the anchor's own item has no such control, so the match would be
     another item's), and — in `tap` — when that part still holds several different controls.
     """
-    nodes = nodes or dump()
+    nodes = dump() if nodes is None else nodes
     if not within:
         return find(sel, nodes)
     anchors = find(within, nodes)
@@ -579,11 +728,25 @@ def find_in(sel, within=None, nodes=None):
             break
     if scope is None:
         raise SystemExit(f"NOT found: {sel!r} anywhere around {within!r}")
-    # a list at the scope, or between the anchor and the scope, means the match is in another item
-    if scope.scrollable or any(p.scrollable for p in ancestors(anchors[0]) if scope in ancestors(p)):
-        raise SystemExit(
-            f"{sel!r} is not inside the same item as {within!r}: the nearest one belongs to the list around it, "
-            "so it would be another item's. Refusing."
+    # A list at the scope, or between the anchor and the scope, means the match is in another item. A list is
+    # not always `scrollable`: rows in a LinearLayout, inside a ScrollView or in nothing, gave the Delete of
+    # the row above (measured). What gives those away is another item's title beside the anchor's own item.
+    item = branch_of(anchors[0], scope)
+    others = [c for c in scope.children if c is not item and holds_a_twin(c, anchors[0], item)] \
+        if item is not anchors[0] else []
+    elsewhere = [t for t in inside if t is not scope and branch_of(t, scope) in others]
+    # An id shared by two items makes the scope a list whatever the match sits in (a header, a footer).
+    # Without one the likeness is only a likeness, and it counts when the match is in that very branch.
+    a_list = scope.scrollable or any(p.scrollable for p in ancestors(anchors[0]) if scope in ancestors(p))
+    if a_list or elsewhere or (others and anchors[0].rid):
+        # Only a match inside an item of its own is proven to be another item's: in a flat list the
+        # nearest Delete may well be the anchor's, and two rows that merely look alike may be one card.
+        proven = len(elsewhere) == len(inside) and (a_list or anchors[0].rid)
+        raise (OtherItems if proven else SystemExit)(
+            f"{sel!r} is not inside the same item as {within!r}: the nearest one "
+            + ("belongs to the list around it, so it would be another item's. Refusing." if a_list or anchors[0].rid else
+               "is beside it, in what looks like another item. Refusing. If they are one card, `dump` shows which "
+               "control it is: name that one without --in (its id, or `--index N`).")
         )
     strays = [a for a in anchors[1:] if a is not scope and scope not in ancestors(a)]
     if strays:
@@ -606,7 +769,6 @@ def tap(sel, index=None, long=False, expect=None, within=None, allow_any=False):
     # error message ({"ok":false…}) before the button, and the tap printed a normal line (measured).
     # It used to take the first and warn — which is how "Delete" hits the wrong Delete and the run
     # still reads green. It refuses now: `--index N` names one, `--any` takes the first on purpose.
-    matched = found[index or 0]
     targets, labels = [], []
     for m in found:
         t = clickable_ancestor(m)
@@ -621,18 +783,11 @@ def tap(sel, index=None, long=False, expect=None, within=None, allow_any=False):
                              "Narrow the selector, name one with --index N, or --any to take the first.")
         print(f"note: {sel!r}{where} is {len(targets)} different controls ({listed}) — --any took the first",
               file=sys.stderr)
-    n = clickable_ancestor(matched)
-    n = ensure_tappable(sel, n, index or 0, within)
+    matched, n = ensure_tappable(sel, nodes, found, index, within, allow_any)
+    refuse_no_size(sel, n)
     refuse_a_stand_in(sel, matched, n)
-    x, y = n.center
-    # The dump still lists nodes the keyboard covers: a tap meant for "Create" typed a "g" into a
-    # field, twice (measured). Same for the stylus pill over a nav rail.
-    for x1, y1, x2, y2 in ime_rects():
-        if x1 <= x < x2 and y1 <= y < y2:
-            raise SystemExit(
-                f"refusing: {shown(n) or sel} @({x},{y}) is under the keyboard — a tap there types instead. "
-                "`hide-keyboard` (or `scroll-to`) first."
-            )
+    x, y = press_point(sel, matched, n)
+    refuse_under_keyboard(shown(n) or sel, x, y)
     if long:
         shell("input", "swipe", str(x), str(y), str(x), str(y), "800")
     else:
@@ -666,31 +821,70 @@ def refuse_a_stand_in(sel, matched, n):
         )
 
 
-def find_elsewhere(sel, within=None, quiet=False):
-    """The same selector in the app's other windows (a dropdown, a popup). Says so when it hits."""
+def app_windows():
+    """The nodes of every window of the app, a dropdown or a popup included."""
     if not DEFAULT_PKG and not APP_PKG_PREFIX and not APP_PKGS:
         return []          # without a package we cannot tell the app's windows from anyone else's
-    found = find_in(sel, within, dump(windows=True))
+    return dump(windows=True)
+
+
+def find_elsewhere(sel, within=None, quiet=False, windows=None):
+    """The same selector in the app's other windows (a dropdown, a popup). Says so when it hits."""
+    windows = app_windows() if windows is None else windows
+    found = find_in(sel, within, windows) if windows else []
     if found and not quiet:
         print(f"note: {sel!r} is in another window of the app (a popup or dropdown), not in the focused one",
               file=sys.stderr)
     return found
 
 
-def wait(sel, timeout=15.0, gone=False):
+def app_is_among(nodes, pkg):
+    """Is any of these nodes the app's? `pkg` may come from --pkg, and then it is the one that counts."""
+    if not pkg and not APP_PKG_PREFIX and not APP_PKGS:
+        return True        # nothing configured: whose they are can't be told
+    return any(n.pkg == pkg or (pkg == DEFAULT_PKG and is_app(n.pkg)) for n in nodes)
+
+
+def unproven_without_the_app(sel, nodes):
+    """
+    "Absent" and "gone" are claims about the app's screen. After a crash to the launcher both passed: the
+    text was not there, and neither was the app — a crash recorded as a pass (measured on a stub).
+    """
+    raise SystemExit(
+        f"UNPROVEN: {sel!r} is not on screen, but neither is the app: what shows is "
+        f"{', '.join(sorted({n.pkg for n in nodes if n.pkg})) or 'an empty tree'}. Did it crash? `crashes` says, `launch` "
+        "brings it back; --any-app if leaving it was the point."
+    )
+
+
+def say_whose(sel, found, pkg):
+    if found and not app_is_among(found, pkg):
+        print(f"note: {sel!r} belongs to {found[0].pkg}, not to the app under test", file=sys.stderr)
+
+
+def wait(sel, timeout=15.0, gone=False, pkg=DEFAULT_PKG, any_app=False):
     t0 = time.time()
-    while time.time() - t0 < timeout:
+    while True:                       # look first, then the clock: `--timeout 0` is "now", not "never"
         # The app's other windows count in BOTH directions: `--gone` looked at the focused window only,
         # so an item showing in a dropdown was "gone" at once while `wait` itself still saw it (measured).
-        elsewhere = False
-        present = bool(find(sel))
-        if not present:
-            present = elsewhere = bool(find_elsewhere(sel, quiet=gone))
-        if present != gone:
+        nodes, windows, elsewhere = dump(), [], []
+        found = find(sel, nodes)
+        if not found:
+            windows = app_windows()
+            elsewhere = find_elsewhere(sel, quiet=gone, windows=windows)
+        present = bool(found or elsewhere)
+        # Between two screens the app may be gone for a moment, so that only counts at the deadline.
+        without_app = gone and not present and not any_app and not app_is_among(nodes + windows, pkg)
+        if present != gone and not without_app:
             print(f"{'gone' if gone else 'visible'}: {sel} ({time.time() - t0:.1f}s)")
+            if not any_app:
+                say_whose(sel, found, pkg)
             return True
+        if time.time() - t0 >= timeout:
+            break
         time.sleep(0.7)
-    nodes = dump()
+    if without_app:
+        unproven_without_the_app(sel, nodes)
     visible = [n.label() for n in nodes if n.label()][:25]
     hint = "" if gone else " `wait` doesn't scroll: if it may be below the fold, use `scroll-to`."
     if gone and elsewhere:
@@ -699,11 +893,49 @@ def wait(sel, timeout=15.0, gone=False):
     raise SystemExit(f"TIMEOUT {timeout}s waiting for {sel!r} to {'disappear' if gone else 'appear'}.{hint} What IS there: {visible}")
 
 
+def assert_on_screen(sel, within=None, absent=False, pkg=DEFAULT_PKG, any_app=False):
+    def seen(look, **kw):
+        try:
+            return look(sel, within, **kw)
+        except OtherItems:
+            if not absent:
+                raise
+            return []
+        except SystemExit as e:
+            if not absent or "NOT found:" not in str(e) or str(e).startswith("NOT found: anchor"):
+                raise
+            return []
+    # Same windows as `find`, `tap` and `wait`: `assert` read the focused one only, so an item showing
+    # in a dropdown failed `assert` and PASSED `assert --absent` while `find` printed it (measured).
+    # In another window means present, and the note says so; "absent" is only what no window of the
+    # app holds.
+    nodes, windows, elsewhere = dump(), [], []
+    present = seen(find_in, nodes=nodes)
+    if not present:
+        windows = app_windows()
+        elsewhere = seen(find_elsewhere, windows=windows)
+    if bool(present or elsewhere) == absent:
+        where = " — in another window of the app, not the focused one" if elsewhere else ""
+        raise SystemExit(f"ASSERT FAILED: {sel!r} is {'present' + where if absent else 'absent'}")
+    if not any_app:
+        if absent and not app_is_among(nodes + windows, pkg):
+            unproven_without_the_app(sel, nodes)
+        say_whose(sel, present, pkg)
+    print(f"ok: {sel} {'absent' if absent else 'present'}")
+
+
 def scroll_to(sel, direction="down", max_swipes=12):
     w, h = screen_size()
+    # The scrollable runs on under the keyboard, and a swipe that starts on the keys types or does nothing.
+    keys = ime_rects(h=h)
+    floor = min(y1 for _, y1, _, _ in keys) if is_keyboard(keys, w, h) else h
+    unseen = ""
     for i in range(max_swipes + 1):
         nodes = dump()
         found = find(sel, nodes)
+        if found and all(n.w <= 0 or n.h <= 0 for n in found):
+            unseen = " It is in the tree with no size: listed, but never on the screen."
+        found = [n for n in found if n.w > 0 and n.h > 0]
         if found:
             n = found[0]
             print(f"found after {i} swipes: {n.label()} [{n.x1},{n.y1}][{n.x2},{n.y2}]")
@@ -711,27 +943,50 @@ def scroll_to(sel, direction="down", max_swipes=12):
         scrollables = sorted((n for n in nodes if n.scrollable), key=lambda n: n.w * n.h, reverse=True)
         area = scrollables[0] if scrollables else None
         cx = area.center[0] if area else w // 2
-        top = (area.y1 if area else 0) + (area.h if area else h) // 4
-        bottom = (area.y1 if area else 0) + 3 * (area.h if area else h) // 4
+        y1, y2 = (area.y1, min(area.y2, floor)) if area else (0, floor)
+        if floor < h and y2 - y1 < h // 10:
+            raise SystemExit("the keyboard covers what would be scrolled — `hide-keyboard` first")
+        top, bottom = y1 + (y2 - y1) // 4, y1 + 3 * (y2 - y1) // 4
         a, b = (bottom, top) if direction == "down" else (top, bottom)
         shell("input", "swipe", str(cx), str(a), str(cx), str(b), "350")
         time.sleep(0.6)
-    raise SystemExit(f"NOT found after {max_swipes} swipes ({direction}): {sel!r}")
+    raise SystemExit(f"NOT found after {max_swipes} swipes ({direction}): {sel!r}.{unseen}")
 
 
 def clear_field(sel=None, n=80, expect=None):
-    """Clears a field: tap, jump to the end, delete `n` characters in ONE `input` call
-    (one `input` call per key costs ~1 s each: 40 deletes were half a minute). With no selector, the
-    FOCUSED field — like `type`, which needs none (the asymmetry cost a campaign a round trip)."""
+    """Clears a field: tap, jump to the end, delete what it holds (at least `n` characters) in ONE `input`
+    call (one `input` call per key costs ~1 s each: 40 deletes were half a minute), and READ IT AGAIN. With no
+    selector, the FOCUSED field — like `type`, which needs none (the asymmetry cost a campaign a round trip).
+
+    It used to send 80 deletes and say "cleared": 40 characters of a longer note stayed, and the `type` that
+    followed passed its own check, because its text was in there too."""
     if sel:
         tap(sel, expect=expect)
+        time.sleep(0.4)
     else:
         nodes = check_expected(expect) or dump()
         if not any(x.focused for x in nodes):
             raise SystemExit("no focused field to clear — pass a selector")
-    shell("input", "keyevent", "KEYCODE_MOVE_END")
-    shell("input", "keyevent", *(["KEYCODE_DEL"] * n))
-    print(f"cleared: {sel or 'the focused field'}")
+    name = sel or "the focused field"
+    box = focused_field(dump())
+    for _ in range(3):
+        before = box.text if box is not None else ""
+        # Both ways: MOVE_END is the end of the LINE, and the lines after it survive a DEL. (Not measured on a
+        # device.) 1000 at most, or the command line gets too long for the device's shell.
+        count = max(n, min(len(before), 1000))
+        shell("input", "keyevent", "KEYCODE_MOVE_END", *["KEYCODE_DEL"] * count, *["KEYCODE_FORWARD_DEL"] * count)
+        box = focused_field(dump())
+        left = box.text if box is not None else ""
+        if not left:
+            print(f"cleared: {name}" + ("" if box is not None else " (no focused text field to read it back from)"))
+            return
+        if left == before:
+            # An empty field dumps its HINT as its text, so what deleting does not change is not a leftover.
+            says = f"{len(left)} characters" if box.password else repr(left)
+            print(f"cleared: {name} — it still shows {says}, which deleting does not change: its hint, or a field that "
+                  "refuses deletion")
+            return
+    raise SystemExit(f"NOT cleared: {len(left)} characters are still in {name} after 3 rounds of deleting. `clear` again.")
 
 
 def watch(seconds, sel=None):
@@ -740,9 +995,18 @@ def watch(seconds, sel=None):
     lives ~2 s and one dump takes ~1.5 s: a single read missed "Session expired" as often as not, and was
     reported as "no message at all" twice (measured). With a selector, it stops as soon as that appears.
     """
-    seen, t0, hit = {}, time.time(), False
+    seen, t0, hit, reads, lost, why = {}, time.time(), False, 0, 0, ""
+    require_one_app()                  # its refusal is about the config, not about one read
     while time.time() - t0 < seconds:
-        nodes = dump()
+        reads += 1
+        try:
+            nodes = dump()
+        except SystemExit as e:
+            # A screen that starts animating is too busy to dump for a while. That ended the watch and threw
+            # away every label already seen, `Session expired` among them.
+            lost, why = lost + 1, str(e)
+            time.sleep(0.5)
+            continue
         now = time.time() - t0
         for n in nodes:
             lab = n.text or n.desc
@@ -754,7 +1018,10 @@ def watch(seconds, sel=None):
             hit = True
             break
     for lab, (first, last) in sorted(seen.items(), key=lambda kv: kv[1][0]):
-        print(f"{first:6.1f}s–{last:5.1f}s  {lab[:100]}")
+        print(f"{first:6.1f}s–{last:5.1f}s  {one_line(lab)}")
+    if lost and not hit:
+        raise SystemExit(f"incomplete: {lost} of {reads} reads failed, so a message may have come and gone unseen"
+                         + (f", {sel!r} included" if sel else "") + f". Watch again. The last one said: {why}")
     if sel and not hit:
         # It used to re-check the labels it collected, which cannot answer `id=` or `class=`
         # selectors: `watch --until "id=…"` printed "appeared" and then exited 1 (measured).
@@ -767,18 +1034,52 @@ def matches_label(sel, label):
     return any(matches(fake, [c]) for c in conds if c[0] in ("text", "desc"))
 
 
+def outermost(nodes):
+    """The checkables among `nodes`, each once, without the ones inside another: a row and its own switch are one."""
+    boxes = []
+    for c in nodes:
+        if c.checkable and all(c is not b for b in boxes):
+            boxes.append(c)
+    return [c for c in boxes if not any(p is b for p in ancestors(c) for b in boxes)]
+
+
+def switches_of(n):
+    """
+    (the switches `n` stands for, how many beside it could be its own when none can be told apart).
+
+    The switch can be the label's own row (an ancestor), inside what matched, or beside it — in that order.
+    The first version looked only inside and beside, and missed a whole-row switch (measured). Beside it
+    means on the same row: rows with no node of their own put every switch of the screen beside every
+    label, and the first one answered for all of them.
+    """
+    own = [c for c in [n, *ancestors(n)[:3]] if c.checkable][:1] or outermost(walk_desc(n))
+    if own or n.parent is None:
+        return own, 0
+    beside = outermost(c for s in n.parent.children if s is not n for c in [s, *walk_desc(s)])
+    level = [c for c in beside if same_row(c, n)]
+    if level or len(beside) == 1:
+        return level or beside, 0
+    return [], len(beside)
+
+
 def state(sel, expect=None):
     """On/off of the switch or checkbox a selector names — or of the one beside the label it matches.
     `--expect on|off` makes it a gate: exit 1 when it is the other."""
-    n = pick(sel)
-    # The switch can be the label's own row (an ancestor), inside what matched, or beside it — in that
-    # order. The first version looked only inside and beside, and missed a whole-row switch (measured).
-    candidates = [n, *ancestors(n)[:3], *walk_desc(n)]
-    if n.parent is not None:
-        candidates += [s for s in n.parent.children if s is not n] + [d for s in n.parent.children for d in walk_desc(s)]
-    box = next((c for c in candidates if c.checkable), None)
-    if box is None:
+    nodes = dump()
+    boxes, beside = [], 0
+    for n in find(sel, nodes) or [pick(sel, nodes=nodes)]:
+        mine, others = switches_of(n)
+        boxes, beside = outermost(boxes + mine), max(beside, others)
+    if len(boxes) > 1:
+        # Like `tap`: several different controls is a question. It took the first, and `--expect on` passed.
+        listed = "; ".join(f"{'ON' if b.checked else 'off'} [{b.x1},{b.y1}][{b.x2},{b.y2}]" for b in boxes[:5])
+        raise SystemExit(f"refusing: {sel!r} is {len(boxes)} different switches ({listed}). Narrow the selector to one.")
+    if not boxes and beside:
+        raise SystemExit(f"{sel!r} has {beside} switches beside it, none on its row, so which one is its own can't be "
+                         "told. Name a text level with the switch: `dump` prints it beside each one.")
+    if not boxes:
         raise SystemExit(f"nothing checkable in or beside {sel!r} — not a switch or checkbox, or its state isn't exposed")
+    box = boxes[0]
     print(f"{'ON' if box.checked else 'off'}  ({box.cls.split('.')[-1]} [{box.x1},{box.y1}][{box.x2},{box.y2}])")
     if expect and (expect == "on") != box.checked:
         raise SystemExit(f"expected {'ON' if expect == 'on' else 'off'}: {sel!r} is {'ON' if box.checked else 'off'}")
@@ -788,31 +1089,63 @@ def state(sel, expect=None):
 LOG_HEADER_RE = re.compile(r"^(\S+ \S+\s+\d+\s+\d+ [VDIWEFA] .*?: )(.*)$")
 
 
+def app_processes(pkg):
+    """pid → name of every process of the app. A service can run in one of its own (`pkg:sync`), and `pidof`
+    gave the main one only: a token logged there came back as "no log lines" (seen on the stub)."""
+    found = {pid: pkg for pid in shell("pidof", pkg, check=False).split()}
+    for line in shell("ps", "-A", "-o", "PID,NAME", check=False).splitlines():
+        pid, _, name = line.strip().partition(" ")
+        name = name.strip()
+        if pid.isdigit() and (name == pkg or name.startswith(pkg + ":")):
+            found[pid] = name
+    return found
+
+
 def app_log(pkg, lines=300, grep=None):
     """
-    The log of the app's RUNNING process, with secret-looking values hidden (keys, JWTs, and the
+    The log of the app's RUNNING processes, with secret-looking values hidden (keys, JWTs, and the
     project's own `android.secretKeys`). A campaign's first P0 lived in logcat, and reading it by hand
     printed a real NFC card id into the transcript and cleared the phone's log with `logcat -c`
     (measured). This reads, filters by the app's pid, hides, and never clears.
     """
-    pids = shell("pidof", pkg, check=False).split()
-    if not pids:
+    processes = app_processes(pkg)
+    if not processes:
         raise SystemExit(f"{pkg} is not running — launch it first: `log` reads the running process only")
-    out = adb("logcat", f"--pid={pids[0]}", "-t", str(lines))
+    logs, streams = [], {}
+    for pid in processes:
+        stamp, lines_read = "", []
+        logs.append(lines_read)
+        for line in adb("logcat", f"--pid={pid}", "-t", str(lines)).splitlines():
+            # Hide inside the message only: the "Tag : " header reads like "key: value", and a tag named
+            # RtrSession hid the word after it (measured here, on a fake log, before shipping).
+            m = LOG_HEADER_RE.match(line)
+            head, message = m.groups() if m else ("", line)
+            stamp = head[:18] or stamp
+            lines_read.append((stamp, head, message))
+    # Merged, not sorted: one process keeps its own order also when the clock is set back.
+    read = list(heapq.merge(*logs, key=lambda entry: entry[0]))
+    for i, (_, head, _) in enumerate(read):
+        streams.setdefault(head[18:], []).append(i)
+    messages = [message for _, _, message in read]
+    for same_tag in streams.values():
+        # JSON printed over several lines has its secret key on one line and the value on another.
+        joined = hide_json(LINE_BREAK.join(messages[i] for i in same_tag))
+        for i, message in zip(same_tag, joined.split(LINE_BREAK)):
+            messages[i] = hide_secrets_in_text(message, inline=True)
     shown_any = False
-    for line in out.splitlines():
-        # Hide inside the message only: the "Tag : " header reads like "key: value", and a tag named
-        # RtrSession hid the word after it (measured here, on a fake log, before shipping).
-        head = LOG_HEADER_RE.match(line)
-        shown = (head.group(1) + hide_secrets_in_text(head.group(2), inline=True)) if head else hide_secrets_in_text(line, inline=True)
+    for (_, head, _), message in zip(read, messages):
+        shown = head + message
         # Filter AFTER hiding: grepping the raw line let `--grep <the secret>` confirm a value by
         # whether anything came back (audit). Grepping by key name still works on the hidden text.
         if grep and grep.lower() not in shown.lower():
             continue
         print(shown)
         shown_any = True
+    who = f"pid {next(iter(processes))}" if len(processes) == 1 else ", ".join(f"{p} {n}" for p, n in processes.items())
     if not shown_any:
-        print(f"(no log lines{' matching ' + repr(grep) if grep else ''} from pid {pids[0]})", file=sys.stderr)
+        print(f"(no log lines{' matching ' + repr(grep) if grep else ''} from {who})", file=sys.stderr)
+    elif len(processes) > 1:
+        print(f"(read, {lines} lines each: {who})", file=sys.stderr)
 
 
 def keyboard_state():
@@ -832,8 +1165,11 @@ def keyboard_state():
     if vis.group(1) != "true":
         return "none"
     w, h = screen_size()
-    area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in ime_rects(out, h))
-    return "keyboard" if area >= 0.15 * w * h else "small"
+    return "keyboard" if is_keyboard(ime_rects(out, h), w, h) else "small"
+
+
+def is_keyboard(rects, w, h):
+    return sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in rects) >= 0.15 * w * h
 
 
 def ime_rects(out=None, h=None):
@@ -1085,6 +1421,14 @@ def rotate(value):
     it: this depends on the emulator image, not on "resizable"). Now the window manager is polled, an "already
     there" is a success, and a reverted lock is re-issued once before giving up.
     """
+    if value == "auto":
+        # `natural` leaves the screen LOCKED at 0, so the device went back to its owner unable to turn.
+        shell("wm", "user-rotation", "free")
+        put_setting("system", "accelerometer_rotation", "1")
+        if get_setting("system", "accelerometer_rotation") != "1":
+            raise SystemExit("auto-rotate is still off: this device did not take it. Turn it on by hand before giving it back.")
+        print("auto-rotate is on again, and nothing holds the rotation")
+        return
     target = 0 if value == "natural" else int(value)
     before = current_rotation()
     if value == "natural":
@@ -1114,10 +1458,122 @@ def rotate(value):
     )
 
 
+def get_setting(space, key):
+    """The value, or "null" when it was never set."""
+    return shell("settings", "get", space, key).strip()
+
+
+def put_setting(space, key, value):
+    if value == "null":
+        shell("settings", "delete", space, key)
+    else:
+        shell("settings", "put", space, key, value)
+
+
+def get_night():
+    out = shell("cmd", "uimode", "night", check=False, with_stderr=True)
+    m = re.search(r"Night mode: (\w+)", out)
+    if not m:
+        raise SystemExit(f"could not read the dark theme from `cmd uimode night`: {out.strip()!r}")
+    return m.group(1)
+
+
+# What a campaign turns on the whole device: how to read it, how to set it.
+# `fontscale` and `night` have NOT been measured on a device yet, only on the stub. For the font, what is
+# read back is the setting: it proves that it was stored, not that the app drew it. Look at a `shot`.
+DIALS = {
+    "fontscale": (lambda: get_setting("system", "font_scale"), lambda v: put_setting("system", "font_scale", v)),
+    "night": (get_night, lambda v: shell("cmd", "uimode", "night", v, check=False)),
+    "demo": (lambda: get_setting("global", "sysui_demo_allowed"), lambda v: put_setting("global", "sysui_demo_allowed", v)),
+}
+
+
+def originals_path():
+    """Beside the device's claim, but not a claim: `release` reads every .json there as one, and a campaign
+    that stops must not take with it what the device was like."""
+    return os.path.join(LOCK_DIR, device_key(adb("get-serialno").strip()) + ".before")
+
+
+def originals(save=None):
+    path = originals_path()
+    if save is not None:
+        os.makedirs(LOCK_DIR, exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump(save, fh)
+        return save
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def turn(name, value):
+    """Set one of DIALS and read it back, remembering what was there the FIRST time — each command is a
+    process of its own, and the second change must not take the first for the original. Returns what it was."""
+    read, write = DIALS[name]
+    now = read()
+    if now == value:
+        return now
+    kept = originals()
+    if kept.get(name, {}).get("set") != now:         # not what we left: somebody chose it since, so it is theirs
+        kept[name] = {"was": now}
+    kept[name]["set"] = value
+    originals(save=kept)                             # before the change, or a failure half way loses it
+    write(value)
+    after = read()
+    if after != value:
+        raise SystemExit(f"{name} did NOT change: asked for {value}, and the device still says {after}.")
+    return now
+
+
+def put_back(name):
+    """What `turn` found the first time, or None when it never changed anything here."""
+    kept = originals()
+    if name not in kept:
+        return None
+    was = kept[name]["was"]
+    read, write = DIALS[name]
+    write(was)
+    after = read()
+    if after != was:
+        raise SystemExit(f"{name} was NOT put back: it was {was}, and the device says {after}.")
+    del kept[name]
+    originals(save=kept)
+    return was
+
+
+def dial(name, value):
+    """`fontscale` and `night`: the contract of `rotate`, plus `reset`."""
+    if value == "reset":
+        was = put_back(name)
+        print(f"{name}: nothing to put back — the harness has not changed it on this device" if was is None
+              else f"{name} is back to {'unset, the default' if was == 'null' else was}")
+        return
+    was = turn(name, value)
+    if was == value:
+        print(f"{name} is already {value}")
+        return
+    time.sleep(1.0)                                  # the activity recreates, as after a rotation
+    print(f"{name}: {'unset' if was == 'null' else was} → {value} (read back). `{name} reset` when done.")
+
+
+def font_scale(value):
+    if value == "reset":
+        return value
+    try:
+        scale = float(value)
+    except ValueError:
+        scale = 0
+    if not 0.5 <= scale <= 2:
+        raise argparse.ArgumentTypeError(f"{value!r} is not `reset` or a scale from 0.5 to 2 (Android's own settings stop at 2)")
+    return str(scale)
+
+
 def demo(on):
     """Freezes the status bar (clock, battery, signal) so two screenshots are comparable."""
     if on:
-        shell("settings", "put", "global", "sysui_demo_allowed", "1")
+        turn("demo", "1")
         for extra in (["enter"], ["clock", "-e", "hhmm", "1200"],
                       ["battery", "-e", "level", "100", "-e", "plugged", "false"],
                       ["network", "-e", "wifi", "show", "-e", "level", "4"],
@@ -1125,6 +1581,7 @@ def demo(on):
             shell("am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", *extra, check=False)
     else:
         shell("am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", "exit", check=False)
+        put_back("demo")               # and the setting that allows it, which `demo on` had turned on
     print(f"demo mode {'ON' if on else 'OFF'}")
 
 
@@ -1159,6 +1616,10 @@ def a11y(min_dp=48):
         in_front = sorted({n.pkg for n in nodes if n.pkg})
         raise SystemExit(f"nothing on screen belongs to {APP_PKG_PREFIX or ' / '.join(APP_PKGS) or DEFAULT_PKG}; in front: {', '.join(in_front) or 'nothing'}")
     clickables = [n for n in app_nodes if n.clickable and n.enabled and n.w > 0 and n.h > 0]
+    if not clickables and not any(n.text or n.desc for n in app_nodes):
+        # And once more: the app is there and exposes nothing — a splash, a map, a game.
+        raise SystemExit(f"UNPROVEN: the app shows {len(app_nodes)} nodes, with no text and no enabled control among them: "
+                         "still loading, or it exposes no accessibility tree (a map, a video, a game). Nothing was checked.")
     for n in clickables:
         clipping = None
         if n.w < px_min - 1 or n.h < px_min - 1:
@@ -1210,7 +1671,7 @@ def a11y(min_dp=48):
                     # (measured): the warning stays, and says what to ask before filing it.
                     issues.append(f"OVERLAP: {described(a)} ↔ {described(b)} ({ix}×{iy}px) — if one floats there on "
                                   "purpose (a card over a map), it's a design question for EYE, not a defect")
-    print(f"a11y: {len(issues)} warnings (density {dens}, screen {w}×{h})")
+    print(f"a11y: {len(issues)} warnings (density {dens}, screen {w}×{h}, {len(clickables)} controls checked)")
     for line in issues:
         print("  " + line)
     for line in notes:
@@ -1325,64 +1786,173 @@ SECRET_JOINED = ("apikey", "privatekey", "accesskey", "secretkey", "encryptionke
                  "password", "passwd", "passphrase", "passcode", "secret", "token", "credential",
                  "sessionid", "sessid")
 # Project words that are credentials HERE — an NFC card id that signs a driver in, an employee number.
-SECRET_PARTS |= {w.lower() for w in (CONFIG.get("android", {}).get("secretKeys") or [])}
+# A listed word is looked for in the whole name with its separators taken out: compared with the parts
+# only, `personalNumber` or `idnummer` could never match anything (measured). Three letters or fewer still
+# match a whole part only — `tan` sits inside `distance`.
+OWN_WORDS = {re.sub(r"[\W\d_]", "", w.lower()) for w in config_list(ANDROID.get("secretKeys"), "android.secretKeys")} - {""}
+SECRET_PARTS |= OWN_WORDS
+SECRET_JOINED += tuple(w for w in OWN_WORDS if len(w) > 3)
 JWT_RE = re.compile(r"eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}")
-ESCAPED_JSON_RE = re.compile(r'\\"(?P<key>[^"\\]+)\\"\s*:\s*(?P<val>\\"(?:[^"\\]|\\[^"])*?\\"|[^,}\]\s\\]+)')
 # A value that looks random: 32+ characters mixing lower case, upper case and digits (base64 / opaque
 # session ids). Hex-only hashes and UUIDs don't match, so ids and checksums stay readable.
 TOKEN_SHAPE_RE = re.compile(r"(?<![\w\-/.])(?=[A-Za-z0-9_\-+/]*[a-z])(?=[A-Za-z0-9_\-+/]*[A-Z])(?=[A-Za-z0-9_\-+/]*\d)[A-Za-z0-9_\-+/]{32,}={0,2}(?![\w\-/.])")
 HIDDEN = "<hidden>"
 
 
-def looks_secret(name):
-    flat = re.sub(r"[^a-z]", "", name.lower())
+@functools.lru_cache(maxsize=4096)                          # a JSON column asks about the same keys on every row
+def secret_words(name):
+    """The words that make a name look like a credential's; none for an ordinary one."""
+    flat = re.sub(r"[\W\d_]", "", name.lower())
     parts = {p.lower() for p in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", re.sub(r"[_\-.\s]+", " ", name))}
     # Plurals too: a project listed `pin` as its secret word and the log printed `"pins": {…}`
     # (measured). One trailing "s" only — nothing else about the word changes.
     parts |= {p[:-1] for p in parts if p.endswith("s")}
-    return bool(parts & SECRET_PARTS) or any(j in flat for j in SECRET_JOINED)
+    return frozenset(parts & SECRET_PARTS) | {j for j in SECRET_JOINED if j in flat}
 
 
-def hide_secret_containers(text):
-    """Hides a whole `{…}` or `[…]` whose KEY is secret-looking.
+def looks_secret(name):
+    return bool(secret_words(name))
 
-    Key-by-key masking misses the values inside: a log line carried `"pins":{"user":…,"truck":…}` and
-    printed every pin in clear, because the inner keys are innocent words (measured). Whatever is
-    under a secret key is secret, however deep.
+
+def holds_nothing(value):
+    """Empty, a flag or a null: not a secret, and hiding it makes a logout read like a session left behind.
+    The brackets after it are the line's (`Session(user=ana, token=null)`)."""
+    value = value.strip("\\\"' \t\r\n")
+    return (value.rstrip(")]}.") in ("", "true", "false", "null", "None")
+            or re.fullmatch(r"\{\s*\}|\[\s*\]", value) is not None)
+
+
+# `app_log` joins the messages of one tag with this, so JSON printed over several lines is read as one.
+LINE_BREAK = "\x1e"
+JSON_KEY_RE = re.compile(r'(?P<q>\\*")(?P<key>[^"\\]+)(?P=q)\s*:\s*')
+JSON_NAME_AFTER_RE = re.compile(r'[^{}\[\]]{0,2000}?\\*"(?:name|key)\\*"\s*:\s*\\*"(?P<name>[^"\\]+)')
+JSON_TOKEN_RE = re.compile(r'''\\*["']|[\[\]{}\x1e]''')
+JSON_BARE_RE = re.compile(r'[^,}\]\s\\"<]*')
+# Pretty-printed JSON goes on with an indented line, a quote or a closing bracket. Anything else is the
+# next message, and an object the log cut short must not swallow it.
+JSON_GOES_ON_RE = re.compile(r'[\s"}\]]')
+
+
+def value_end(text, start, slashes=0):
+    """Where the JSON value at `start` ends. `slashes` is how many backslashes come before each of its
+    quotes: 0 in plain JSON, 1 for JSON kept in a string, 3 for JSON in a string in a string.
+
+    An object or a list is one value: what is under a secret key is secret however deep, and the keys inside
+    are innocent words (`"pins":{"user":…}` printed every pin — measured). One that never closes — logcat
+    cuts a line at ~4000 bytes — goes to the end.
     """
-    out, i = [], 0
-    for m in re.finditer(r'\\?"(?P<key>[^"\\]+)\\?"\s*:\s*(?=[\[{])', text):
-        if m.end() < i or not looks_secret(m.group("key")):
+    first = JSON_TOKEN_RE.match(text, start)
+    if not first or first.group() in ("]", "}", LINE_BREAK) or (first.group() not in "[{" and len(first.group()) != slashes + 1):
+        return JSON_BARE_RE.match(text, start).end()
+    quote, depth = None, 0
+    for m in JSON_TOKEN_RE.finditer(text, start):
+        token = m.group()
+        if token == LINE_BREAK:                              # no string goes over a line: it was cut
+            if not depth or not JSON_GOES_ON_RE.match(text, m.end()):
+                return m.start()
+            quote = None
+        elif token in "[]{}":
+            if not quote:
+                depth += 1 if token in "[{" else -1
+                if depth <= 0:
+                    return m.end()
+        elif len(token) <= slashes and token[-1] == '"':     # the string this JSON is kept in ends here
+            return m.start()
+        elif (len(token) - 1) % (2 * slashes + 2) == slashes and quote in (None, token[-1]):
+            quote = None if quote else token[-1]
+            if not quote and not depth:
+                return m.end()
+    return len(text)
+
+
+def replace_in_json(text, stand_in):
+    """`text` with every value under a secret-looking JSON key replaced by `stand_in(value)`, and nothing
+    else touched — at any depth of escaping, because a session is often JSON kept inside a string
+    (`{"user": "{\\"sessionId\\":…}"}`: the outer key is innocent — measured)."""
+    out, done, pos, named = [], 0, 0, None
+    while True:
+        m = JSON_KEY_RE.search(text, pos)
+        if not m:
+            return "".join(out) + text[done:]
+        key, start, slashes = m.group("key"), m.end(), len(m.group("q")) - 1
+        pos, secret = start, looks_secret(key)
+        if key in ("name", "key"):
+            # {"name":"Authorization","value":"Bearer …"}: HTTP inspectors and HAR files keep headers so, in
+            # either order, and the word that says it is a secret is the other field's value.
+            end = start if text[start:start + 1] in ("{", "[") else value_end(text, start, slashes)
+            named = end if looks_secret(text[start:end]) else None
+        elif key == "value" and not secret:
+            secret = named is not None and not re.search(r"[{}\[\]]", text[named:m.start()])
+            after = not secret and JSON_NAME_AFTER_RE.match(text, value_end(text, start, slashes))
+            secret = secret or bool(after) and looks_secret(after.group("name"))
+        if not secret:
             continue
-        open_ch = text[m.end()]
-        close_ch = "}" if open_ch == "{" else "]"
-        depth, j, in_str, esc = 0, m.end(), False, False
-        while j < len(text):
-            c = text[j]
-            if in_str:
-                if esc:
-                    esc = False
-                elif c == "\\":
-                    esc = True
-                elif c == '"':
-                    in_str = False
-            elif c == '"':
-                in_str = True
-            elif c == open_ch:
-                depth += 1
-            elif c == close_ch:
-                depth -= 1
-                if depth == 0:
-                    j += 1
-                    break
-            j += 1
+        end = value_end(text, start, slashes)
+        value = text[start:end]
+        if not holds_nothing(value):
+            out += [text[done:start], stand_in(value)]
+            done = pos = end
+
+
+def hide_json(text):
+    # A line that was hidden is still a line: the log prints one for each it read.
+    return replace_in_json(text, lambda value: HIDDEN + (LINE_BREAK + HIDDEN) * value.count(LINE_BREAK))
+
+
+def hide_xml(text):
+    """shared_prefs: `<string name="auth_token">value</string>`, `<string name="token" value="…" />`, and a
+    string set, whose values are children — `<set name="auth_tokens">` printed every one (measured)."""
+    def sub(m):
+        if not looks_secret(m.group("key")) or holds_nothing(m.group("val")):
+            return m.group(0)
+        return m.group(1) + HIDDEN + m.group("end")
+
+    text = re.sub(r'(<set name="(?P<key>[^"]+)"[^>]*(?<!/)>)(?P<val>.*?)(?P<end></set>)', sub, text, flags=re.S)
+    text = re.sub(r'(name="(?P<key>[^"]+)"[^>]*(?<!/)>)(?P<val>[^<]*)(?P<end><)', sub, text)
+    return re.sub(r'(name="(?P<key>[^"]+)"[^>]*?value=")(?P<val>[^"]*)(?P<end>")', sub, text)
+
+
+URL_RE = re.compile(r"""[^\s"'<>\\,;{}]*""")               # as far as minified JSON, which has no spaces, goes on after it
+# A key starts where its run of characters does: from every `-` of one long word, 60 KB took 25 s (measured).
+INLINE_KEY_RE = re.compile(r"""(?<![\w.\-])(?P<key>[\w.\-]+)(?P<q>["']?)\s*(?P<sep>[=:])\s*""")
+# A quoted value, then a hex id with spaces (nfcId=04 a1 b2 c3), then one word. `&` ends a word too: a form
+# body is `grant_type=refresh&refresh_token=abc` on one line. The quote that closes a label (`"Password:","x"`)
+# opens no value.
+INLINE_VALUE_RE = re.compile(r"""(?!["']\s*[,}\]]\s*(?:["'{}\],]|\w+["']?\s*[:=]|$))"""
+                             r"""(?:"(?:[^"\\\n]|\\.)*(?:"|$|(?=\n))|'(?:[^'\\\n]|\\.)*(?:'|$|(?=\n)))"""
+                             r"""|[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2})+|[^\s,;&}\]"'<]+""")
+# A password carries punctuation — `password=ab,cd9!` printed `,cd9!` — so it ends only where the line shows
+# another field, a closing quote or bracket, or a space. Where it would end at once there is none (`password=, user=ana`).
+PASSWORD_END = r"""[)\]}"',;.]*(?:\s|$)|&|[,;][\w.\-]+["']?\s*[=:]|\\*["']\s*[,:}\]]|</"""
+PASSWORD_VALUE_RE = re.compile(rf"""(?!{PASSWORD_END})[^\s&"'<{{\[][^\s&]*?(?={PASSWORD_END})""")
+
+
+def hide_inline(text):
+    """`key=value` and `key: value` anywhere in a line. An innocent key does not use up what follows it:
+    `url=https://x/?token=…` and `Login failed: password=…` hold the secret in its value, and both printed."""
+    out, done, pos, url_end = [], 0, 0, 0
+    while True:
+        m = INLINE_KEY_RE.search(text, pos)
+        if not m:
+            return "".join(out) + text[done:]
+        pos = start = m.end()
+        if text.startswith("//", start):
+            url_end = URL_RE.match(text, start).end()
+        # A colon after `"key"` is JSON, and `hide_json` has read its value: here `null,"user"` was a password.
+        # Inside a URL it is a port or part of the path: `https://auth.example.com:8443/v1`.
+        if not looks_secret(m.group("key")) or (m.group("sep") == ":" and (m.group("q") == '"' or m.start() < url_end)):
+            continue
+        if text[start:start + 1] in ("{", "["):
+            end = value_end(text + "\n", start)
+            if end > len(text):                              # never closed: this line, not the rest of the file
+                end = start + len(text[start:].split("\n", 1)[0])
         else:
-            continue  # never closed: leave it alone
-        out.append(text[i:m.end()])
-        out.append(HIDDEN)
-        i = j
-    out.append(text[i:])
-    return "".join(out)
+            value = (PASSWORD_VALUE_RE.match(text, start) if re.search("pass|pwd", m.group("key").lower()) else None) \
+                or INLINE_VALUE_RE.match(text, start)
+            end = value.end() if value else start
+        if end > start and not holds_nothing(text[start:end]):
+            out += [text[done:start], HIDDEN]
+            done = pos = end
 
 
 def hide_secrets_in_text(text, inline=False):
@@ -1391,47 +1961,22 @@ def hide_secrets_in_text(text, inline=False):
     XML, JSON, key=value — and any JWT anywhere. Anything else that holds a credential must be read
     by a project-side reader that does the same (R11): the STORE oracle never prints a credential.
     """
-    def keyed(pattern, value_group):
-        def sub(m):
-            value = m.group(value_group).strip('"').strip()
-            if not looks_secret(m.group("key")) or value in ("", "true", "false"):  # a flag is not a secret
-                return m.group(0)
-            s, e = m.span(value_group)
-            return m.string[m.start():s] + HIDDEN + m.string[e:m.end()]
-        return pattern, sub
-
-    rules = [
-        # <string name="auth_token">value</string>
-        keyed(re.compile(r'name="(?P<key>[^"]+)"[^>]*(?<!/)>(?P<val>[^<]*)<'), "val"),
-        # <string name="token" value="…" />
-        keyed(re.compile(r'name="(?P<key>[^"]+)"[^>]*?value="(?P<val>[^"]*)"'), "val"),
-        # "password": "…"   /   "token": 123
-        keyed(re.compile(r'"(?P<key>[^"]+)"\s*:\s*(?P<val>"(?:[^"\\]|\\.)*"|[^,}\]\s]+)'), "val"),
-        # password=…   /   token: …
-        keyed(re.compile(r'^(?P<ind>\s*)(?P<key>[\w.\-]+)\s*[=:]\s*(?P<val>.+)$', re.M), "val"),
-        # …inside a log line: nfcId=04 a1 b2 c3, token: abc — a hex id with spaces is one value.
-        # `&` ends a value too: a form body is `grant_type=refresh&refresh_token=abc` on one line.
-        keyed(re.compile(r'(?P<key>\b[A-Za-z][\w.\-]*)\s*[=:]\s*(?P<val>(?:[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2})+)|[^\s,;&}\]"\'<]+)'), "val"),
-    ]
     # An HTTP auth header: the credential follows a scheme word, so the key/value rules hide the
     # scheme and print the credential (measured on `Authorization: Token <40 hex>`, which no shape
     # rule catches). Everything after the colon goes.
-    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|cookie|set-cookie)(\s*[:=]\s*)\S[^\r\n]*',
+    text = re.sub(r'(?i)\b((?:proxy-)?authorization|x-api-key|cookie|set-cookie)(\s*[:=]\s*)(?!(?:null|None)\b)\S[^\r\n]*',
                   lambda m: m.group(1) + m.group(2) + HIDDEN, text)
-    # JSON stored INSIDE a string — {"user": "{\\"sessionId\\":\\"…\\"}"}, a common Multiplatform
-    # Settings / SharedPreferences shape: the outer key "user" looks harmless and the session id inside
-    # printed (measured). Same rules on the escaped form, and tokens hidden by their SHAPE too.
-    text = ESCAPED_JSON_RE.sub(lambda m: m.group(0) if not looks_secret(m.group("key")) or not m.group("val").strip('\\"')
-                               else m.group(0)[:m.start("val") - m.start()] + HIDDEN, text)
+    # https://ana:password@host
+    text = re.sub(r"""(://[^/\s:@?#]*:)[^/\s?#"'<\\]+(?=@)""", lambda m: m.group(1) + HIDDEN, text)
     text = TOKEN_SHAPE_RE.sub(HIDDEN, text)
-    text = hide_secret_containers(text)
-    if inline:
-        # A log message: "key = rest of the line" is not a value here — "token: <jwt>, user=John" hid the
-        # user too (measured on a fake log). Only the in-line rule and the structured ones apply.
-        rules = rules[:3] + rules[4:]
-    for pattern, sub in rules:
-        text = pattern.sub(sub, text)
-    return JWT_RE.sub(HIDDEN, text)
+    text = hide_xml(hide_json(text))
+    if not inline:
+        # A line of its own: password=…   /   token: … In a log message "key = rest of the line" is not a
+        # value — "token: <jwt>, user=John" hid the user too (measured on a fake log).
+        text = re.sub(r"^(\s*(?P<key>[\w.\-]+)\s*[=:]\s*)(?P<val>.+)$",
+                      lambda m: m.group(1) + HIDDEN if looks_secret(m.group("key")) and not holds_nothing(m.group("val"))
+                      else m.group(0), text, flags=re.M)
+    return JWT_RE.sub(HIDDEN, hide_inline(text))
 
 
 def store_path(alias, table, what):
@@ -1467,17 +2012,20 @@ def require_run_as(pkg):
 
 def read_app_file(rel, pkg):
     """The bytes of a file in the app's data folder, or None when it is not there."""
-    data = adb("exec-out", "run-as", pkg, "cat", rel, binary=True, check=False)
+    data = adb("exec-out", "run-as", pkg, "cat", shlex.quote(rel), binary=True, check=False)
     # A refusal or a missing file comes back as TEXT on this channel; written to disk it becomes
-    # "file is not a database" — measured. Never take it for content.
-    if not data or data.startswith((b"cat:", b"run-as:")) or b"No such file" in data[:200]:
-        return None
-    return data
+    # "file is not a database" — measured. Never take it for content. But a store emptied on logout is no
+    # bytes at all, and a log can hold those very words: then the folder says whether the file is there.
+    refused = data.startswith((b"cat:", b"run-as:"))
+    if data and not refused and b"No such file" not in data[:200]:
+        return data
+    sizes = [size for size, path in list_app_files(pkg, rel) if path == rel]
+    return data if sizes and (sizes[0] == len(data) or data and not refused) else None
 
 
 def list_app_files(pkg, folder="."):
     """(size, path) of every file under `folder` in the app's data folder, or [] when it is not there."""
-    out = adb("shell", "run-as", pkg, "find", folder, "-type", "f", "-exec", "stat", "-c", "'%s %n'", "{}", "+",
+    out = adb("shell", "run-as", pkg, "find", shlex.quote(folder), "-type", "f", "-exec", "stat", "-c", "'%s %n'", "{}", "+",
               check=False, with_stderr=True)
     rows = []
     for line in out.splitlines():
@@ -1495,6 +2043,15 @@ def not_there(rel, pkg):
             "`ui.py files` lists every file the app has.")
 
 
+def read_wal(rel, pkg, header=False):
+    """The database's `-wal`, or its header only; nothing when there is none (an error is text: no magic number).
+    `dd`, not `head -c`: toybox has `-c` since October 2017, after Android 8. What it reports comes on the same channel, after the bytes."""
+    wal = shlex.quote(rel + "-wal")
+    data = adb("exec-out", "run-as", pkg, *(("dd", "bs=32", "count=1", "if=" + wal) if header else ("cat", wal)),
+               binary=True, check=False)
+    return (data[:32] if header else data) if data[:3] == b"\x37\x7f\x06" else b""
+
+
 def pull_db(alias, pkg=DEFAULT_PKG):
     """
     Copies one of the app's SQLite databases to a temp dir, **including its `-wal`** — without it you
@@ -1502,17 +2059,24 @@ def pull_db(alias, pkg=DEFAULT_PKG):
     """
     rel = store_path(alias, DBS, "database")
     require_run_as(pkg)
-    tmp = tempfile.mkdtemp(prefix="qa_db_")
-    name = os.path.basename(rel)
-    for suffix in ("", "-wal", "-shm"):
-        data = read_app_file(rel + suffix, pkg)
-        if data:
-            with open(os.path.join(tmp, name + suffix), "wb") as f:
-                f.write(data)
-    path = os.path.join(tmp, name)
-    if not os.path.exists(path):
-        shutil.rmtree(tmp, ignore_errors=True)
+    for _ in range(5):
+        # A checkpoint between the reads restarts the log, and the old main file with the new `-wal` is a
+        # database that never existed: rows missing, no error. Its header (the salts) says it happened.
+        # `-shm` is not copied: SQLite builds it again from the log.
+        before = read_wal(rel, pkg, header=True)
+        main, wal = read_app_file(rel, pkg), read_wal(rel, pkg)
+        if before == wal[:32] == read_wal(rel, pkg, header=True):
+            break
+    else:
+        raise SystemExit(f"{rel} was being written on every one of 5 reads, so no copy of it is whole. "
+                         "Let the app finish what it is doing (a sync?) and ask again.")
+    if main is None:
         raise SystemExit(not_there(rel, pkg))
+    path = os.path.join(tempfile.mkdtemp(prefix="qa_db_"), os.path.basename(rel))
+    for suffix, data in (("", main), ("-wal", wal)):
+        if data or not suffix:
+            with open(path + suffix, "wb") as f:
+                f.write(data)
     return path
 
 
@@ -1520,9 +2084,19 @@ KEY_COLUMNS = ("key", "name", "pref_key", "_key", "setting", "property", "field"
 VALUE_COLUMNS = ("value", "val", "_value", "data", "content")
 
 
-def scrambled_copy(con):
-    """A copy of the database, in memory, with every secret value replaced by a random one — and the
-    tables it could not do that to.
+def is_plain_id(name, declared, rowid):
+    """A whole number that names a row, not a credential: `session_id INTEGER` (workouts, charging sessions —
+    every join on it was refused as a guess at a secret), or any `…_id INTEGER PRIMARY KEY`. A PIN is a
+    number too, and so may be a word the project listed: those stay secret."""
+    words = secret_words(name)
+    return "INT" in declared.upper() and not words & OWN_WORDS and (
+        words <= {"session", "sessionid", "sessid"} or (rowid and re.search(r"_(?:id|ID)$|[a-z]I[Dd]$", name) is not None))
+
+
+def scrambled_copy(con, read):
+    """A copy of the database, in memory, with every secret value in the `read` (table, column) pairs replaced
+    by a stand-in; the columns it could not do that to; the columns that only look secret; and the function
+    that put stand-ins inside JSON.
 
     A query run on both tells which cells DEPEND on a secret: they are the ones that come out
     different. Names cannot tell — `select password p`, a subquery, a CTE or `substr(token, 1, 5)` all
@@ -1531,26 +2105,83 @@ def scrambled_copy(con):
     """
     mem = sqlite3.connect(":memory:")
     con.backup(mem)
+    salt = os.urandom(16)
+    digest = lambda v: hashlib.blake2b(repr(v).encode("utf-8", "replace"), key=salt).digest()      # noqa: E731
+
+    def stand_in(v):
+        # The same type, because text over an INTEGER PRIMARY KEY is an error that left the whole table as it
+        # was (measured); and the same secret gives the same stand-in, so two tables still join on it.
+        if isinstance(v, (int, float)):
+            return int.from_bytes(digest(v)[:7], "big")
+        return digest(v)[:16] if isinstance(v, bytes) else "\u00a7" + digest(v).hex()[:16]
+
+    def other_characters(value):
+        """Every character another one of its kind, and the JSON around them as it was, so the rest of the
+        document still answers: its length, a `like`, the fields that are no secret."""
+        turn = iter(digest(value) * (len(value) // 64 + 1))
+
+        def one(m):
+            c = m.group()
+            if m.group("keep"):
+                return c
+            n = next(turn)
+            return str((int(c) + n % 8) % 9 + 1) if c in "0123456789" else chr(97 + (ord(c) - 97 + 1 + n % 25) % 26)
+        # Kept: a key, a number's sign, point and exponent, true/false/null, an escape. Without them the copy
+        # is no JSON at all, and the query fails.
+        return re.sub(r'(?P<keep>\\*"[^"\\]*\\*"\s*:|(?<=\d)(?:[eE][+-]?|\.)(?=\d)|-(?=\d)|\b(?:true|false|null)\b'
+                      r'|\\+(?:u[0-9a-fA-F]{4}|.))|[^\s"{}\[\],:]', one, value)
+
+    def mask(text):
+        return replace_in_json(text, other_characters)
+
+    @functools.lru_cache(maxsize=1)                         # asked twice for a cell that changes: whether, and to what
+    def mask_or_null(text):
+        masked = mask(text)
+        return None if masked == text else masked
+
     mem.create_function("qa_secret", 1, lambda k: int(looks_secret(str(k or ""))))
+    mem.create_function("qa_stand_in", 1, stand_in)
+    mem.create_function("qa_mask", 1, mask_or_null)
+    mem.execute("pragma ignore_check_constraints = on")
     quoted = lambda name: '"' + name.replace('"', '""') + '"'          # noqa: E731
-    other = "'\u00a7' || hex(randomblob(8))"
-    failed = []
+    unmasked, ids, secrets = set(), set(), set()
     for (name,) in mem.execute("select name from sqlite_master where type = 'trigger'").fetchall():
         mem.execute(f"drop trigger {quoted(name)}")
-    tables = [r[0] for r in mem.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")]
+    # A search index (Room's @Fts4) keeps its text in `<index>_content` and is written through its own name:
+    # written there too, a cell was masked twice, or the write was refused.
+    contents = {r[0].lower() + "_content": r[0].lower() for r in
+                mem.execute("select name from sqlite_master where type = 'table' and sql like 'create virtual %'")}
+    tables = [r[0] for r in mem.execute("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")
+              if r[0].lower() not in contents]
+    of_contents = {contents[t] for t, _ in read if t in contents}
     for table in tables:
-        try:
-            cols = [r[1] for r in mem.execute(f"pragma table_info({quoted(table)})")]
-            for c in (c for c in cols if looks_secret(c)):
-                mem.execute(f"update {quoted(table)} set {quoted(c)} = {other} "
-                            f"where {quoted(c)} is not null and {quoted(c)} != ''")
-            key = next((c for c in cols if c.lower() in KEY_COLUMNS), None)
-            for v in (c for c in cols if key and c.lower() in VALUE_COLUMNS):
-                mem.execute(f"update {quoted(table)} set {quoted(v)} = {other} "
-                            f"where qa_secret({quoted(key)}) and {quoted(v)} is not null and {quoted(v)} != ''")
-        except sqlite3.Error:
-            failed.append(table)
-    return mem, failed
+        cols = mem.execute(f"pragma table_info({quoted(table)})").fetchall()
+        only_key = sum(1 for c in cols if c[5]) == 1
+        key = next((c[1] for c in cols if c[1].lower() in KEY_COLUMNS), None)
+        wanted, stored = {c for t, c in read if t == table.lower()}, {c[1].lower() for c in cols}
+        if wanted - stored - {"rowid"} or table.lower() in of_contents:
+            wanted = stored                                  # a generated column: made from the others
+        for _, name, declared, _, _, pk in cols:
+            if name.lower() not in wanted:
+                continue
+            c, secret = quoted(name), looks_secret(name)
+            if secret and is_plain_id(name, declared, pk and only_key):
+                ids.add(name.lower())
+                continue
+            # `length`, not `!= ''`: comparing asks for the column's collation, and Android's own (LOCALIZED)
+            # does not exist here. With an index on it nothing can be written, and the column is `unmasked`.
+            changes = [(c, "length(%s) > 0" % c, "qa_stand_in")] if secret else [(c, f"typeof({c}) = 'text' and qa_mask({c}) is not null", "qa_mask")]
+            if key and name.lower() in VALUE_COLUMNS and not secret:
+                changes.insert(0, (c, f"qa_secret({quoted(key)}) and length({c}) > 0", "qa_stand_in"))
+            if secret:
+                secrets.add(name.lower())
+            for column, where, how in changes:
+                try:
+                    mem.execute(f"update {quoted(table)} set {column} = {how}({column}) where {where}")
+                except sqlite3.Error:
+                    if mem.execute(f"select 1 from {quoted(table)} where {where} limit 1").fetchone():
+                        unmasked.add(name.lower())           # a real secret is left; a plain title is not one
+    return mem, unmasked, ids - secrets, mask
 
 
 def query(path, sql):
@@ -1559,35 +2190,53 @@ def query(path, sql):
     Read-only, and it says so: an `update`/`delete` used to run against the **temp copy** pulled from
     the device and print nothing, so it looked like a write that worked and changed nothing (audit).
     """
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    words = re.sub(r"--[^\n]*|/\*.*?\*/|;", " ", sql, flags=re.S).split()
+    if not words:
+        raise SystemExit(f"no SQL to run: {sql!r}. An unset shell variable? `ui.py db <alias> \"select …\"`")
+    # Quoted: Firestore's `firestore.%5BDEFAULT%5D…` was decoded into another name and never opened.
+    con = sqlite3.connect(f"file:{urllib.parse.quote(path)}?mode=ro", uri=True)
+    read = set()
+
+    def note(action, table, column, *_):
+        if action == sqlite3.SQLITE_READ and column:
+            read.add((table.lower(), column.lower()))
+        return sqlite3.SQLITE_OK
+
     try:
+        con.set_authorizer(note)
         cur = con.execute(sql)
         if cur.description is None:
-            raise SystemExit(f"`db` only reads: {sql.split()[0].lower()!r} would change the copy pulled from "
+            raise SystemExit(f"`db` only reads: {words[0].lower()!r} would change the copy pulled from "
                              "the device, not the app's store. Drive the app to change its data (R10).")
         cols = [d[0] for d in cur.description]
         rows = cur.fetchall()
-        mem, unscrambled = scrambled_copy(con)
+        mem, unmasked, ids, mask = scrambled_copy(con, frozenset(read))
         try:
             other = mem.execute(sql).fetchall()
         finally:
             mem.close()
-    except sqlite3.Error as e:
+    except (sqlite3.Error, sqlite3.Warning) as e:      # two statements are a Warning until Python 3.11
         # A typo'd column used to end in a Python traceback; the database's own words are the answer.
         raise SystemExit(f"SQL error: {e} — in: {sql}")
     finally:
         con.close()
-    if unscrambled and any(looks_secret(t) for t in re.findall(r"[A-Za-z_]\w*", sql)) and " as " in sql.lower():
-        # Where the copy could not be made, names are all there is to go by — the old rule stands.
-        raise SystemExit(f"a secret-looking column behind an alias or an expression can't be hidden in "
-                         f"{', '.join(unscrambled)} — select it by its own name (R11)")
+    for name in sorted(unmasked):
+        # The copy still holds the real value here, so a cell that depends on it cannot be told: only the
+        # column itself, under its own name and named nowhere else, is known to come out hidden.
+        named = len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", sql, re.I))
+        out = [c.lower() for c in cols]
+        if name not in out or named > out.count(name) or (name in VALUE_COLUMNS and not set(out) & set(KEY_COLUMNS)):
+            raise SystemExit(f"the secret in {name!r} can't be hidden behind an alias, an expression or a condition in "
+                             "this table — select it by its own name, and a settings value beside its key (R11)")
     if len(other) != len(rows):
         # Which rows come back depends on a secret's VALUE: the answer itself says what the value is.
         raise SystemExit("this query chooses its rows by the value of a secret (the same query over other "
                          "secret values returns a different number of rows), so its result would say what "
-                         "the value is. Ask whether it is set — `is not null`, `!= ''` — not what it is (R11).")
-    depends = [[a != b for a, b in zip(r, o)] for r, o in zip(rows, other)]
-    secret = [looks_secret(c) for c in cols]
+                         "the value is. Ask whether it is set — `is not null`, `!= ''` — not what it is (R11). "
+                         "If that column is an ordinary id kept as text, read each table on its own.")
+    # A JSON cell that differs only in the secrets inside it is not hidden whole: they are, when it prints.
+    depends = [[a != b and not (isinstance(a, str) and mask(a) == b) for a, b in zip(r, o)] for r, o in zip(rows, other)]
+    secret = [looks_secret(c) and c.lower() not in ids for c in cols]
     # A settings table is `(key, value)`: no column name is secret, and the secret sits in the value
     # of the row whose key says so — `password | hunter2` printed in full (measured).
     key_col = next((i for i, c in enumerate(cols) if c.lower() in KEY_COLUMNS), None)
@@ -1608,7 +2257,9 @@ def query(path, sql):
             for i in val_cols:
                 row_secret[i] = True
         print(" | ".join(
-            "" if v is None or v == "" else HIDDEN if hide else hide_secrets_in_text(str(v))
+            "" if v is None or v == "" else HIDDEN if hide
+            # `file` refuses binary because it can hold a session; WorkManager's `input` does (audit).
+            else f"<blob, {len(v)} bytes>" if isinstance(v, bytes) else hide_secrets_in_text(str(v))
             for v, hide in zip(r, row_secret)
         ))
     return rows
@@ -1633,6 +2284,8 @@ def app_file(alias, pkg, out=None):
     data = read_app_file(rel, pkg)
     if data is None:
         raise SystemExit(not_there(rel, pkg))
+    if not data:
+        print(f"({rel} is there, and it is empty: 0 bytes)", file=sys.stderr)
     if out:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         with open(out, "wb") as f:
@@ -1654,8 +2307,9 @@ def app_file(alias, pkg, out=None):
         )
     # SharedPreferences writes a stored JSON object with its quotes escaped as `&quot;`, so the
     # session inside an innocent key (`user`, `profile`) matched no rule and printed whole
-    # (measured). The entities are expanded before hiding, and the file is printed that way.
-    print(hide_secrets_in_text(html.unescape(text)))
+    # (measured). The entities are expanded before hiding, and the file is printed that way. The values
+    # that are XML of their own go first: expanded, `ab&lt;cd` ends at its `<` and the rest printed.
+    print(hide_secrets_in_text(html.unescape(hide_xml(text))))
 
 
 def mentions_app(line, pkg):
@@ -1707,10 +2361,10 @@ def installed(pkg, apk=None):
 def running_avds():
     """Running AVD name → its serial this boot (`emulator-<port>`), or None when the port is not on its
     command line. Read from the computer's processes: no emulator is asked, no adb server started."""
-    procs = subprocess.run(["ps", "-ax", "-o", "command"], capture_output=True, text=True).stdout.splitlines()
+    procs = subprocess.run(["ps", "-axww", "-o", "command"], capture_output=True, text=True).stdout.splitlines()
     running = {}
     for line in procs:
-        m = re.search(r"(?:^|\s)-avd\s+(\S+)", line)
+        m = re.search(r"(?:^|\s)-avd\s+(\S+)", line) or re.match(r"\S*(?:qemu-system|emulator)\S*(?:\s.*?)?\s@([\w.-]+)(?=\s|$)", line)
         if m and ("qemu" in line or "emulator" in line):
             port = re.search(r"(?:^|\s)-port\s+(\d+)", line)
             running.setdefault(m.group(1), f"emulator-{port.group(1)}" if port else None)
@@ -1774,12 +2428,32 @@ def device_key(serial):
     return f"serial-{serial}"
 
 
+def aliases_of(serial, devices):
+    """Which of these `devices` the serial is. An `avd:` entry is only looked up when it can be the one: an
+    emulator nobody can tell apart stopped every command on a phone named by its serial (measured on the stub)."""
+    name = device_key(serial)
+    if name.startswith("avd-"):
+        return {k for k, v in devices.items() if v in (serial, "avd:" + name[4:])}
+    found = {k for k, v in devices.items() if v == serial}
+    if found or not serial.startswith("emulator-"):
+        return found
+    return {k for k, v in devices.items() if v.startswith("avd:") and resolve_device(v) == serial}
+
+
 def read_lock(key):
     try:
         with open(os.path.join(LOCK_DIR, key + ".json")) as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return None
+
+
+def in_use(key, whose=""):
+    """` · in use by …` when a campaign's claim on this lock is live, for `avds`."""
+    lock = read_lock(key)
+    if not lock or time.time() - lock.get("at", 0) >= LOCK_STALE_S:
+        return ""
+    return f" · {whose}in use by {os.path.basename(lock['project'])}, last command {int((time.time() - lock['at']) // 60)} min ago"
 
 
 def claim_device(serial):
@@ -1789,29 +2463,48 @@ def claim_device(serial):
     "running", never "in use": a campaign had to read the process list by hand to know whether the
     other one was driving the shared AVD (measured). `ui.py release` frees it when a campaign stops.
     """
-    key = device_key(serial)
-    lock = read_lock(key)
-    mine = project_name()
-    if lock and lock.get("project") != mine and time.time() - lock.get("at", 0) < LOCK_STALE_S:
-        ago = int((time.time() - lock["at"]) // 60)
-        raise SystemExit(
-            f"{key[4:] if key.startswith('avd-') else serial} is in use by another campaign: {lock['project']} "
-            f"(last command {ago} min ago). Two campaigns can't drive one device at once — wait for it to stop "
-            "(it runs `ui.py release`), or, if that campaign is really over, `ui.py release --force`."
-        )
+    key, mine = device_key(serial), project_name()
     os.makedirs(LOCK_DIR, exist_ok=True)
-    with open(os.path.join(LOCK_DIR, key + ".json"), "w") as fh:
-        json.dump({"project": mine, "at": time.time()}, fh)
+    path = os.path.join(LOCK_DIR, key + ".json")
+    with open(os.path.join(LOCK_DIR, ".guard"), "w") as guard:
+        # Reading and stamping are one step: two campaigns started together both read "free" and both drove
+        # the device (7 of 20 starts, measured).
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        lock = read_lock(key)
+        if lock and lock.get("project") != mine and time.time() - lock.get("at", 0) < LOCK_STALE_S:
+            ago = int((time.time() - lock["at"]) // 60)
+            alias = next((k for k, v in DEVICES.items() if v in (serial, "avd:" + key[4:])), None)
+            raise SystemExit(
+                f"{key[4:] if key.startswith('avd-') else serial} is in use by another campaign: {lock['project']} "
+                f"(last command {ago} min ago). Two campaigns can't drive one device at once — wait for it to stop "
+                "(it runs `ui.py release`), or, if that campaign is really over, "
+                f"`ui.py {f'--device {alias}' if alias else f'--serial {serial}'} release --force`."
+            )
+        with open(path + ".new", "w") as fh:
+            json.dump({"project": mine, "at": time.time(), "serial": serial}, fh)
+        os.replace(path + ".new", path)                      # never half-written for `avds` or `release`
 
 
-def release_locks(force=False):
-    """Free this project's claims without needing a device.
+def release_locks(force=False, device=None):
+    """Free this project's claims without needing a device — all of them, or those on `device` (a value of
+    `devices`): `--device phone release --force` freed every campaign's, on every device (audit).
 
     Keyed by the lock's `project`, not by a serial: the emulator is usually gone by the time a
     campaign stops, and `release` then refused with "no device reachable" (audit). `--force` frees
     the locks of other projects too — only when that campaign is really over.
     """
-    mine, freed = project_name(), []
+    mine, freed, only, off = project_name(), [], None, None
+    if device:
+        try:
+            serial = resolve_device(device)
+        except SystemExit:                                   # running, but which serial it has is unknown
+            serial = None
+        only = {f"avd-{device[4:]}"} if device.startswith("avd:") else {device_key(device)}
+        only |= {f"serial-{serial}"} if serial else set()
+        # An emulator that is off is claimed under its name, and only the claim still says which serial it had.
+        # One that is running under its name has another serial now.
+        off = device if f"serial-{device}" == device_key(device) else None
+        running = running_avds()
     for name in sorted(os.listdir(LOCK_DIR)) if os.path.isdir(LOCK_DIR) else []:
         if not name.endswith(".json"):
             continue
@@ -1821,25 +2514,17 @@ def release_locks(force=False):
                 lock = json.load(fh)
         except (OSError, ValueError):
             lock = {}
+        if only is not None and name[:-5] not in only and (
+                off is None or lock.get("serial") != off or name[4:-5] in running):
+            continue
         owner = lock.get("project", "?")
         if owner != mine and not force:
             print(f"{name[:-5]}: claimed by {owner}, left alone — `release --force` only if that campaign is over")
             continue
         os.remove(path)
         freed.append(f"{name[:-5]} (was {owner})")
-    print("released: " + ", ".join(freed) if freed else "nothing to release: this project holds no claim")
-
-
-def release_device(serial, force=False):
-    key = device_key(serial)
-    lock = read_lock(key)
-    if not lock:
-        print("not claimed by anyone")
-        return
-    if lock.get("project") != project_name() and not force:
-        raise SystemExit(f"claimed by {lock['project']}, not by this project — `release --force` only if that campaign is over")
-    os.remove(os.path.join(LOCK_DIR, key + ".json"))
-    print(f"released (was {lock['project']})")
+    print("released: " + ", ".join(freed) if freed else
+          f"nothing to release: this project holds no claim{' on ' + ' / '.join(sorted(only)) if only else ''}")
 
 
 def avds():
@@ -1865,9 +2550,12 @@ def avds():
         api = re.search(r"android-([\d.]+)", cfg.get("image.sysdir.1", ""))
         size = f"{cfg.get('hw.lcd.width', '?')}×{cfg.get('hw.lcd.height', '?')}"
         state = running.get(name, "not running")
-        lock = read_lock(f"avd-{name}") if name in running else None
-        if lock and time.time() - lock.get("at", 0) < LOCK_STALE_S:
-            state += f" · in use by {os.path.basename(lock['project'])}, last command {int((time.time() - lock['at']) // 60)} min ago"
+        if name in running:
+            state += in_use(f"avd-{name}")
+            if running[name].startswith("running"):
+                # Its claim is under a serial nobody can tie to a name: say who has the ones that may be it.
+                state += "".join(in_use(f[:-5], f[7:-5] + " ") for f in sorted(os.listdir(LOCK_DIR) if os.path.isdir(LOCK_DIR) else [])
+                                 if re.fullmatch(r"serial-emulator-\d+\.json", f) and f[7:-5] not in running.values())
         print(f"{name:<40} API {api.group(1) if api else '?':<6} {size:<11} {state}")
 
 
@@ -1880,9 +2568,9 @@ def main():
     p.add_argument("--pkg", default=DEFAULT_PKG,
                    help="the app to act on; the default is android.package from qa.config.json")
     p.add_argument("--any-app", action="store_true",
-                   help="allow input when another app is in front (a share sheet, a browser)")
+                   help="accept another app in front (a share sheet, a browser), for input and for an absence")
     p.add_argument("--allow-device-change", action="store_true",
-                   help="allow rotate/size/demo/clear-crashes/net changes on a device listed in managedDevices")
+                   help="allow rotate/size/demo/fontscale/night/clear-crashes/net changes on a device listed in managedDevices")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("dump"); s.add_argument("--all", action="store_true", help="include nodes with no text")
     in_help = "only inside the item this selector names (e.g. a card's title); refuses when ambiguous"
@@ -1917,8 +2605,8 @@ def main():
     sub.add_parser("avds", help="every AVD, its Android version and size, which are running and which are in use; touches no device")
     s = sub.add_parser("serial", help="the adb serial a `devices` alias means right now — for project-side scripts")
     s.add_argument("alias")
-    s = sub.add_parser("release", help="free the device for another campaign (run it when this one stops)")
-    s.add_argument("--force", action="store_true", help="free a device another campaign left claimed")
+    s = sub.add_parser("release", help="free this campaign's devices, or the one --device names (run it when the campaign stops)")
+    s.add_argument("--force", action="store_true", help="free what other campaigns left claimed too — with --device, that device only")
     s = sub.add_parser("claim", help="refuse if another campaign is driving the device, else stamp it (net.sh uses this)")
     s.add_argument("--changes-device", action="store_true", help="the caller is about to change device-wide settings")
     s = sub.add_parser("installed", help="version and install time; with --apk, exit 1 unless the installed app IS that file")
@@ -1928,7 +2616,12 @@ def main():
     s = sub.add_parser("open"); s.add_argument("url", help="deep link / VIEW intent, delivered to the app")
     s = sub.add_parser("shot"); s.add_argument("name"); s.add_argument("--dir", default="qa-shots")
     s.add_argument("--overwrite", action="store_true", help="replace a screenshot already saved under that name")
-    s = sub.add_parser("rotate"); s.add_argument("value", choices=["0", "1", "2", "3", "natural"])
+    s = sub.add_parser("rotate"); s.add_argument("value", choices=["0", "1", "2", "3", "natural", "auto"],
+                                               help="0-3 and natural LOCK the screen; auto gives it back: no lock, auto-rotate on")
+    s = sub.add_parser("fontscale", help="the device's font size, read back; `reset` restores what was there")
+    s.add_argument("value", type=font_scale, metavar="0.5-2|reset")
+    s = sub.add_parser("night", help="the device's dark theme, read back; `reset` restores what was there")
+    s.add_argument("value", choices=["on", "off", "reset"])
     s = sub.add_parser("size", help="resizable emulator: phone, unfolded or tablet — read back from the window manager")
     s.add_argument("kind", choices=sorted(SIZES))
     s = sub.add_parser("demo"); s.add_argument("state", choices=["on", "off"])
@@ -1955,7 +2648,7 @@ def main():
         # campaign fell back to raw `adb shell input tap`. SUPPRESS keeps a subcommand's default from
         # overwriting the flag when it was passed up front.
         sub.choices[name].add_argument("--any-app", action="store_true", default=argparse.SUPPRESS,
-                                       help="allow input when another app is in front (a share sheet, a browser)")
+                                       help="accept another app in front (a share sheet, a browser), for input and for an absence")
     a = p.parse_args()
     if CONFIG_PATH is None and a.cmd not in ("avds", "serial", "release"):
         # Before any adb call, so nothing is claimed or driven: without a config there is no package,
@@ -1964,13 +2657,23 @@ def main():
         raise SystemExit(
             f"no qa.config.json found (looked from {os.getcwd()} upwards and in $QA_CONFIG), so `{a.cmd}` would "
             "drive whatever device adb picks, with no package and no allow-list. Copy qa.config.example.json "
-            "into the project and fill it in (SKILL.md §2.1 step 8)."
+            "into the project and fill it in (SKILL.md §2.1 step 5)."
         )
     if CONFIG_PATH and not DEVICES and a.cmd not in ("avds", "serial", "release"):
         print(f"note: no `devices` allow-list in {CONFIG_PATH}: driving whatever adb picks", file=sys.stderr)
+    for name in sorted(MANAGED - set(DEVICES) - set(DEVICES.values())) if DEVICES else []:
+        if not name.startswith("emulator-"):
+            print(f"note: {name!r} in `managedDevices` is neither an alias nor a serial in `devices`, so it protects "
+                  f"nothing. Aliases: {', '.join(sorted(DEVICES))}", file=sys.stderr)
     if a.device:
         if a.device not in DEVICES:
             raise SystemExit(f"unknown device alias {a.device!r}; `devices` in qa.config.json has: {', '.join(sorted(DEVICES)) or 'nothing'}")
+    if a.cmd == "release":
+        # No device needed: a campaign that has already shut its emulator down still has to free the
+        # claim, and `release` used to refuse with "no device reachable" (audit).
+        release_locks(a.force, a.serial or DEVICES.get(a.device))
+        return
+    if a.device:
         serial = resolve_device(DEVICES[a.device])
         if serial is None:
             raise SystemExit(
@@ -1993,19 +2696,11 @@ def main():
             raise SystemExit(f"device {a.alias!r} is {DEVICES[a.alias]}, which is not running")
         print(serial)
         return
-    global CLAIM
-    CLAIM = a.cmd != "release"
-    if a.cmd == "release":
-        # No device needed: a campaign that has already shut its emulator down still has to free the
-        # claim, and `release` used to refuse with "no device reachable" (audit).
-        release_locks(a.force)
-        return
     require_device()
     changes = a.cmd in DEVICE_CHANGING or (a.cmd == "claim" and a.changes_device)
     if changes and MANAGED and not (a.allow_device_change or os.environ.get("QA_ALLOW_DEVICE_CHANGE")):
         serial = os.environ.get("ANDROID_SERIAL") or subprocess.run([ADB, "get-serialno"], capture_output=True, text=True).stdout.strip()
-        names = {serial} | {k for k, v in DEVICES.items() if resolve_device(v) == serial}
-        if names & MANAGED:
+        if serial in MANAGED or aliases_of(serial, {k: v for k, v in DEVICES.items() if {k, v} & MANAGED}):
             raise SystemExit(
                 f"refusing: {serial} is in managedDevices — not the campaign's to alter, and this "
                 f"{'changes device-wide settings' if a.cmd != 'clear-crashes' else 'clears the device log buffers'}. "
@@ -2013,6 +2708,9 @@ def main():
             )
     if a.cmd == "claim":
         return
+    if (a.cmd in INPUT_CMDS and not a.any_app) or a.cmd == "launch" or (a.cmd == "crashes" and not a.all):
+        # `dump` refused a prefix that is two apps; these decide whose screen or crash it is without a tree.
+        require_one_app()
     if a.cmd in INPUT_CMDS and not a.any_app:
         require_app_in_front(a.pkg)
     if a.cmd in ("launch", "installed", "stop", "kill", "open", "db", "files", "file", "crashes", "log") and not a.pkg:
@@ -2038,7 +2736,7 @@ def main():
         tap(a.sel, a.index, long=a.cmd == "longpress", expect=a.expect, within=a.within,
             allow_any=a.allow_any)
     elif a.cmd == "wait":
-        wait(a.sel, a.timeout, a.gone)
+        wait(a.sel, a.timeout, a.gone, a.pkg, a.any_app)
     elif a.cmd == "watch":
         watch(a.seconds, a.until)
     elif a.cmd == "log":
@@ -2046,23 +2744,7 @@ def main():
     elif a.cmd == "state":
         state(a.sel, a.expect)
     elif a.cmd == "assert":
-        def seen(look):
-            try:
-                return bool(look(a.sel, a.within))
-            except SystemExit as e:
-                if not a.absent or "NOT found:" not in str(e) or str(e).startswith("NOT found: anchor"):
-                    raise
-                return False
-        # Same windows as `find`, `tap` and `wait`: `assert` read the focused one only, so an item showing
-        # in a dropdown failed `assert` and PASSED `assert --absent` while `find` printed it (measured).
-        # In another window means present, and the note says so; "absent" is only what no window of the
-        # app holds.
-        present = seen(find_in)
-        elsewhere = not present and seen(find_elsewhere)
-        if (present or elsewhere) == a.absent:
-            where = " — in another window of the app, not the focused one" if elsewhere else ""
-            raise SystemExit(f"ASSERT FAILED: {a.sel!r} is {'present' + where if a.absent else 'absent'}")
-        print(f"ok: {a.sel} {'absent' if a.absent else 'present'}")
+        assert_on_screen(a.sel, a.within, a.absent, a.pkg, a.any_app)
     elif a.cmd == "scroll-to":
         scroll_to(a.sel, a.dir, a.max)
     elif a.cmd == "type":
@@ -2141,6 +2823,10 @@ def main():
         screenshot(a.name, a.dir, a.overwrite)
     elif a.cmd == "rotate":
         rotate(a.value)
+    elif a.cmd == "fontscale":
+        dial("fontscale", a.value)
+    elif a.cmd == "night":
+        dial("night", {"on": "yes", "off": "no"}.get(a.value, a.value))
     elif a.cmd == "size":
         resize(a.kind)
     elif a.cmd == "demo":

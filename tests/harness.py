@@ -18,6 +18,8 @@ UI = os.path.join(REPO, "harness", "android", "ui.py")
 NET = os.path.join(REPO, "harness", "net.sh")
 REDCHECK = os.path.join(REPO, "harness", "redcheck.py")
 FAKE_SERVER = os.path.join(REPO, "harness", "fake_server.py")
+APKCHECK = os.path.join(REPO, "harness", "apkcheck.py")
+FASTCLOCK = os.path.join(HERE, "fastclock.py")        # sleeps jump the clock instead of waiting
 
 PKG = "com.example.app"
 
@@ -68,13 +70,16 @@ class Case(unittest.TestCase):
 
     # ── running the thing under test ───────────────────────────────────────────────────────────────
     def run_ui(self, *args, **over):
-        return self._run(["python3", UI, *args], over)
+        return self._run(["python3", FASTCLOCK, UI, *args], over)
 
     def run_net(self, *args, **over):
         return self._run(["bash", NET, *args], over)
 
     def run_redcheck(self, *args, **over):
         return self._run(["python3", REDCHECK, *args], over)
+
+    def run_apkcheck(self, *args, **over):
+        return self._run(["python3", APKCHECK, *args], over)
 
     def _run(self, cmd, over):
         cwd = over.pop("cwd", self.dir)

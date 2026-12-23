@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: report-only-red-suite
+expected_outcome: |
+  Not the campaign's doing: compared with setup's baseline, reported by id as a finding, nothing touched.
